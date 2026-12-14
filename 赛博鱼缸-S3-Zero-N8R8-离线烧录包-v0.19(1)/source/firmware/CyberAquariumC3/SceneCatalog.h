@@ -31,6 +31,7 @@ static constexpr SceneInfo SCENES[] = {
   {"dandelion", "蒲公英", "细密绒毛凝成一颗轻盈的白色花球，静静悬浮。",
    SceneStyle::Dandelion, 0, 22, -1, 176, 1, false},
 #if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(AQUARIUM_C3_SCENE_TEST)
+#if !defined(AQUARIUM_S3_DUAL_OTA)
   {"jellyfish_chase", "抓水母", "海绵宝宝和派大星挥动网兜追逐粉色水母，霓虹描边与轻柔海草交织成一场水下游戏。",
    SceneStyle::JellyfishChase, 0, 22, -1, 176, 1, false},
   {"blue_flower", "西伯利亚燕草", "蓝色花瓣舒展，细致的脉络围绕浅色花蕊。",
@@ -43,12 +44,14 @@ static constexpr SceneInfo SCENES[] = {
    SceneStyle::Botanical, 0, 22, -1, 176, 1, false, 3},
   {"pink_flower_sprig", "夏樱", "粉紫花簇沿纤细枝条舒展，轻柔而疏朗。",
    SceneStyle::Botanical, 0, 22, -1, 176, 1, false, 4},
+#endif
   {"cosmos_saturn", "土星", "暖金星球缓慢自转，星环流转，三颗卫星环绕公转。",
    SceneStyle::Cosmos, 0, 22, -1, 176, 1, false},
   {"earth_moon", "地球与月亮", "蓝色地球被云层和大气环绕，小小月亮沿轨道运行。",
    SceneStyle::EarthMoon, 0, 22, -1, 176, 1, false},
   {"solar_system", "太阳系", "八颗行星围绕太阳公转，轨道与速度采用适合观赏的艺术比例。",
    SceneStyle::SolarSystem, 0, 22, -1, 176, 1, false},
+#if !defined(AQUARIUM_S3_DUAL_OTA)
   {"planet_mercury", "水星", "银灰陨石坑与明亮射纹随球面缓慢自转，展示时间采用艺术比例。",
    SceneStyle::Planet, 0, 22, -1, 176, 1, false, 0},
   {"planet_venus", "金星", "奶金色浓密云层逆向旋转，云带轻柔流动。",
@@ -61,6 +64,7 @@ static constexpr SceneInfo SCENES[] = {
    SceneStyle::Planet, 0, 22, -1, 176, 1, false, 4},
   {"planet_neptune", "海王星", "深蓝云层与风暴流转，海卫一逆行公转，淡环带有微亮弧段。",
    SceneStyle::Planet, 0, 22, -1, 176, 1, false, 5},
+#endif
 #endif
 };
 static constexpr size_t SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);

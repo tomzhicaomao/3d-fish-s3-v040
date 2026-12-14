@@ -418,6 +418,7 @@
       <input id="brightSlider" type="range" min="0.15" max="1.0" step="0.05" value="1.0">
       <span id="brightVal">100%</span>
     </div>
+    <p class="stageHint" style="margin-top:-10px;font-size:11px;opacity:.75">实体屏调光需将屏幕 BL 线从 3V3 改接 GPIO1（未改接时夜间仍自动软件黑屏兜底）</p>
     <div class="sliderRow">
       <span>环境效果</span>
       <label><input type="checkbox" id="chkClock" checked> 正向时钟</label>
@@ -533,7 +534,7 @@
       </div>
       <h3>快速遥控实体设备</h3>
       <div class="quickRow">
-        <button id="espSyncSceneBtn">同步当前场景到实体屏</button>
+        <button id="espSyncSceneBtn" class="primary">合并同步场景与鱼群到实体屏</button>
         <button id="espFeedBtn">遥控实体投喂</button>
         <button id="espFwBtn">遥控实体放烟花</button>
       </div>

@@ -36,8 +36,8 @@ function Assert-Package {
         }
     } finally { $hasher.Dispose() }
     $app = Get-Item -LiteralPath (Join-Path $root $expectedPaths[3])
-    $slotSize = if ($c3) { 0x3e0000 } else { 0x7c0000 }
-    if ($app.Length -gt $slotSize) { throw '程序超出应用分区容量。' }
+    $slotSize = if ($c3) { 0x3e0000 } else { 0x3b0000 }
+    if ($app.Length -gt $slotSize) { throw ('程序超出双 OTA 应用分区容量（上限 ' + $slotSize + ' 字节）。') }
 }
 
 function Get-WriteArguments([string]$SelectedPort) {

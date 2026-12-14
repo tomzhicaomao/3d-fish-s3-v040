@@ -10,13 +10,14 @@ constexpr const char *BOARD_NAME = "ESP32-S3 N16R8 (Quad Flash)";
 constexpr const char *FIRMWARE_VERSION = "0.19-s3-n16r8";
 #else
 constexpr const char *BOARD_NAME = "Waveshare ESP32-S3-Zero N8R8";
-constexpr const char *FIRMWARE_VERSION = "0.20-s3-eco";
+constexpr const char *FIRMWARE_VERSION = "0.21-s3-studio2";
 #endif
 constexpr const char *AP_PREFIX = "CyberFishS3";
 constexpr const char *DISPLAY_LABEL = "ST7789 / S3";
-constexpr const char *WIRING_LABEL = "SCK4 MOSI6 CS7 DC10 RES5";
+constexpr const char *WIRING_LABEL = "SCK4 MOSI6 CS7 DC10 RES5 BL1";
 constexpr const char *BOOT_SCENE_ID = "eco_reef";
 constexpr int PIN_RES = 5;
+constexpr int PIN_BL = 1;
 #elif defined(CONFIG_IDF_TARGET_ESP32C3)
 constexpr bool IS_S3 = false;
 constexpr const char *BOARD_NAME = "ESP32-C3 SuperMini";

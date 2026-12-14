@@ -21,9 +21,9 @@ Windows 10/11 64 位电脑；微雪 ESP32-S3-Zero N8R8（8MB Flash）；USB 数�
 三、屏幕接线（断电操作）
 金逸晨1.54英寸240x240、8针SPI ST7789屏：
 GND -> GND；VCC -> 3V3；SCL -> GPIO4；SDA -> GPIO6；
-RES -> GPIO5；DC -> GPIO10；CS -> GPIO7；BL -> 3V3。
-VCC/BL接法需符合实际模块规格，RES 接所列 GPIO。
-Zero 板的针脚位置见同目录的 接线图.png。屏幕 VCC 和 BL 可用一分二杜邦线共接 3V3，无需面包板。
+RES -> GPIO5；DC -> GPIO10；CS -> GPIO7；BL -> GPIO1（PWM背光调光与夜间息屏）。
+兼容说明：若旧设备 BL 仍直连 3V3，直接刷入新版固件同样安全可用，夜间息屏会自动启用软件黑屏兜底；如需在 Studio 中调节背光亮度，请断电将 BL 改接 GPIO1。
+升级说明：首次从单分区旧固件升级到双 OTA 新分区时，必须通过本 USB 串口工具写入新分区表（会保留 NVS Wi-Fi 设置，但会重置原 LittleFS 手绘鱼分区）；后续版本升级可直接在 CyberFish Studio 的「ESP32 & OTA」页无线完成。
 
 四、使用鱼缸
 开机显示热点、密码和IP约15秒，随后进入场景。

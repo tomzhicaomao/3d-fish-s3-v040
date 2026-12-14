@@ -1,8 +1,8 @@
 import { NeonPainter, FluidSwimmer, TAU, clamp } from './engine/neon-renderer.js';
 import { SPECIES_CATALOG, CURATED_PRESETS, renderNeonJelly, renderNeonBenthic, renderSpeciesThumbnail, renderClassicRay, renderNeonTurtle } from './engine/species-catalog.js';
-import { DECOR_THEMES, renderReefDecor } from './engine/reef-decor.js';
+import { DECOR_THEMES, renderReefDecorBack, renderReefDecorFront } from './engine/reef-decor.js';
 import { HolidayTreeScene } from './engine/holiday-tree.js';
-import { VectorDrawer, loadSavedVectorFish, saveVectorFish, deleteVectorFish } from './engine/vector-drawer.js';
+import { VectorDrawer, loadSavedVectorFish, saveVectorFish, deleteVectorFish, packVfishBinary } from './engine/vector-drawer.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,7 +52,7 @@ function rebuildSwimmers() {
 }
 
 function renderNeonReefBackground(painter, time) {
-  renderReefDecor(painter, activeDecor, time, world);
+  renderReefDecorBack(painter, activeDecor, time, world);
 
   // Rising glowing bubbles
   for (const b of bubbles) {
@@ -156,6 +156,8 @@ function renderStage() {
       else if (s.isNeonTurtle) renderNeonTurtle(painter, s, world);
       else s.renderVectorFish(painter, s.customVector || s.spec.vectors, s.spec.primary, s.spec.accent || '#ffffff');
     }
+    // Layer 3 foreground occlusion (subtle bottom tufts & pebbles)
+    renderReefDecorFront(painter, activeDecor, world.time, world);
     // Acoustic shockwave ripples from glass tap
     for (const rp of tapRipples) {
       const ring = [];
@@ -370,7 +372,17 @@ $('stageCanvas').addEventListener('pointerdown', (e) => {
 
 $('glowSlider').oninput = (e) => { glowBoost = parseFloat(e.target.value); $('glowVal').textContent = `${glowBoost.toFixed(2)}×`; };
 $('speedSlider').oninput = (e) => { speedBoost = parseFloat(e.target.value); $('speedVal').textContent = `${speedBoost.toFixed(2)}×`; };
-$('brightSlider').oninput = (e) => { brightness = parseFloat(e.target.value); $('brightVal').textContent = `${Math.round(brightness * 100)}%`; };
+let brightSyncTimer = null;
+$('brightSlider').oninput = (e) => {
+  brightness = parseFloat(e.target.value);
+  $('brightVal').textContent = `${Math.round(brightness * 100)}%`;
+  if ($('espBadge').textContent.startsWith('在线')) {
+    clearTimeout(brightSyncTimer);
+    brightSyncTimer = setTimeout(() => {
+      espCall('/api/brightness', 'POST', { value: Math.round(brightness * 100) }).catch(() => {});
+    }, 150);
+  }
+};
 $('chkClock').onchange = (e) => { showClock = e.target.checked; };
 $('chkRain').onchange = (e) => { showRain = e.target.checked; };
 $('chkHoloStd').onchange = (e) => { holoStdMode = e.target.checked; setPrismView(holoStdMode); };
@@ -438,10 +450,15 @@ function renderSavedVectors() {
     renderSpeciesThumbnail(thumb, v, NeonPainter);
     const title = document.createElement('strong');
     title.style.fontSize = '12px';
-    title.textContent = v.name;
+    let sizeTag = '';
+    try {
+      const pk = packVfishBinary(v);
+      sizeTag = ` · ${pk.byteLength}B`;
+    } catch {}
+    title.textContent = v.name + sizeTag;
     const row = document.createElement('div');
     row.className = 'quickRow';
-    row.innerHTML = `<button class="deploy primary">入缸</button><button class="del">删除</button>`;
+    row.innerHTML = `<button class="deploy primary">入缸</button><button class="pushEsp">推实体</button><button class="del">删除</button>`;
     div.append(thumb, title, row);
     div.querySelector('.deploy').onclick = () => {
       if (!activeIds.includes(v.id)) {
@@ -450,6 +467,23 @@ function renderSavedVectors() {
       }
       setActiveScene('reef');
       rebuildSwimmers();
+    };
+    div.querySelector('.pushEsp').onclick = async () => {
+      try {
+        const pk = packVfishBinary(v);
+        const res = await espCall('/api/fish/custom', 'POST', {
+          format: 'vfish',
+          id: v.id,
+          name: v.name,
+          layer: String(v.layer || 0),
+          vfish: pk.hex,
+        });
+        $('espLog').textContent = res.ok
+          ? `已推送矢量鱼「${v.name}」到实体屏（${pk.strokeCount}笔 / ${pk.vertexCount}点 / ${pk.byteLength}B）`
+          : `推送失败：${res.error || '未知错误'}`;
+      } catch {
+        $('espLog').textContent = '推送失败：请先在「ESP32 & OTA」页测试连接实体设备。';
+      }
     };
     div.querySelector('.del').onclick = () => {
       savedVectors = deleteVectorFish(v.id);
@@ -491,8 +525,63 @@ $('espConnectBtn').onclick = async () => {
   }
 };
 $('espInfoBtn').onclick = () => espCall('/api/info', 'POST').then(() => { $('espLog').textContent = '已触发实体屏幕显示连接信息 15 秒'; }).catch(() => {});
-$('espSyncSceneBtn').onclick = () => espCall('/api/scene', 'POST', { scene_id: activeScene === 'reef' ? 'eco_reef' : 'holiday_tree' })
-  .then(() => { $('espLog').textContent = '已同步场景到实体 ESP32！'; }).catch(() => {});
+$('espSyncSceneBtn').onclick = async () => {
+  try {
+    const targetScene = activeScene === 'reef' ? 'eco_reef' : 'holiday_tree';
+    await espCall('/api/scene', 'POST', { scene_id: targetScene });
+    await espCall('/api/brightness', 'POST', { value: Math.round(brightness * 100) }).catch(() => {});
+
+    if (targetScene !== 'eco_reef') {
+      $('espLog').textContent = '已同步圣诞树场景与背光亮度到实体 ESP32！';
+      return;
+    }
+
+    // Merge mode: upload missing custom vector fish first, then merge Studio roster into device roster (max 8)
+    const [catRes, customRes] = await Promise.all([
+      espCall('/api/eco/catalog'),
+      espCall('/api/fish/custom'),
+    ]);
+    const validBuiltin = new Set((catRes.species || []).map((s) => s.id));
+    const existingCustom = new Set((customRes.items || []).map((c) => c.id));
+    const existingRoster = String(catRes.active_list || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+    const studioTokens = [];
+    let uploaded = 0;
+    for (const id of activeIds) {
+      if (id.startsWith('vec_')) {
+        const v = savedVectors.find((x) => x.id === id);
+        if (!v) continue;
+        if (!existingCustom.has(v.id)) {
+          const pk = packVfishBinary(v);
+          const up = await espCall('/api/fish/custom', 'POST', {
+            format: 'vfish', id: v.id, name: v.name, layer: String(v.layer || 0), vfish: pk.hex,
+          });
+          if (up.ok) { existingCustom.add(v.id); uploaded++; }
+        }
+        studioTokens.push('custom:' + v.id);
+      } else if (validBuiltin.has(id)) {
+        studioTokens.push(id);
+      }
+    }
+
+    // Merge: keep existing device items, append new Studio items, cap at 8 (keep newest when overflowing)
+    const merged = [...existingRoster];
+    let addedCount = 0;
+    for (const tk of studioTokens) {
+      if (!merged.includes(tk)) {
+        merged.push(tk);
+        addedCount++;
+      }
+    }
+    const trimmed = merged.length > 8 ? merged.slice(merged.length - 8) : merged;
+    const rosterRes = await espCall('/api/eco/roster', 'POST', { list: trimmed.join(',') });
+    $('espLog').textContent = rosterRes.ok
+      ? `合并同步完成：上传 ${uploaded} 条手绘矢量鱼，新增 ${addedCount} 条入缸（当前实体同屏 ${trimmed.length} 条），已同步亮度 ${Math.round(brightness * 100)}%。`
+      : `鱼群同步失败：${rosterRes.error || '未知错误'}`;
+  } catch {
+    $('espLog').textContent = '同步失败：请确认实体 ESP32 在线且已刷入支持 CORS 的新版固件。';
+  }
+};
 $('espFeedBtn').onclick = () => espCall('/api/feed', 'POST').then(() => { $('espLog').textContent = '已遥控实体鱼缸投喂！'; }).catch(() => {});
 $('espFwBtn').onclick = () => espCall('/api/holiday/firework', 'POST').then(() => { $('espLog').textContent = '已遥控实体屏幕放烟花！'; }).catch(() => {});
 $('otaUploadBtn').onclick = async () => {

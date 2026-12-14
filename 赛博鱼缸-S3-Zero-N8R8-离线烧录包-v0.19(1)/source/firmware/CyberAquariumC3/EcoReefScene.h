@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "Aquarium.h"
 #include "CustomFishStore.h"
+#include "FastReefMath.h"
 
 namespace ecoReef {
 
@@ -102,6 +103,7 @@ class Scene {
   struct Creature {
     bool active = false;
     bool isCustom = false;
+    bool isVectorCustom = false;
     int speciesIdx = 0;
     int customSlot = -1;
     Layer layer = Layer::MidFish;
@@ -109,6 +111,9 @@ class Scene {
     float targetX = 108, targetY = 108;
     float phase = 0, turnTime = 2, chew = 0, growth = 1.0f;
     bool right = true;
+    bool turning = false;
+    float turnElapsed = 0;
+    int turnFrom = 1, turnTo = 1;
   };
 
   struct FoodItem {
@@ -133,6 +138,7 @@ class Scene {
   Bubble bubbles[kMaxBubbles]{};
   RainDrop rain[kMaxRain]{};
   CustomFishStore::LoadedSprite customSprites[kMaxCreatures]{};
+  CustomFishStore::LoadedVector customVectors[kMaxCreatures]{};
   String activeSpecList = PRESETS[0].items;
   float time = 0;
   float fountainUntil = 0;
@@ -155,6 +161,7 @@ class Scene {
   void applyRoster(const String &csv, CustomFishStore &store, Preferences *prefs) {
     for (auto &c : creatures) c.active = false;
     for (auto &cs : customSprites) cs.id = "";
+    for (auto &cv : customVectors) { cv.id = ""; cv.strokeCount = 0; }
 
     int total = 0, jellies = 0, benthic = 0;
     String accepted;
@@ -175,10 +182,19 @@ class Scene {
 
       if (token.startsWith("custom:")) {
         const String cid = token.substring(7);
-        if (!store.load(cid, customSprites[total])) continue;
-        c.isCustom = true;
-        c.customSlot = total;
-        c.layer = static_cast<Layer>(customSprites[total].layer);
+        if (store.loadVector(cid, customVectors[total])) {
+          c.isCustom = true;
+          c.isVectorCustom = true;
+          c.customSlot = total;
+          c.layer = static_cast<Layer>(customVectors[total].layer);
+        } else if (store.load(cid, customSprites[total])) {
+          c.isCustom = true;
+          c.isVectorCustom = false;
+          c.customSlot = total;
+          c.layer = static_cast<Layer>(customSprites[total].layer);
+        } else {
+          continue;
+        }
       } else {
         const int idx = findSpeciesIndex(token.c_str());
         if (idx < 0) continue;
@@ -363,7 +379,23 @@ class Scene {
       c.x = std::max(22.0f, std::min(194.0f, c.x));
       if (c.layer == Layer::TopJelly) c.y = std::max(26.0f, std::min(96.0f, c.y));
       else if (c.layer == Layer::MidFish) c.y = std::max(28.0f, std::min(172.0f, c.y));
-      if (std::fabs(c.vx) > 1.2f) c.right = c.vx >= 0;
+      if (std::fabs(c.vx) > 1.2f) {
+        const bool nextRight = c.vx >= 0;
+        if (c.isVectorCustom && nextRight != c.right && !c.turning) {
+          c.turning = true;
+          c.turnElapsed = 0.0f;
+          c.turnFrom = c.right ? 1 : -1;
+          c.turnTo = nextRight ? 1 : -1;
+        }
+        c.right = nextRight;
+      }
+      if (c.turning) {
+        c.turnElapsed += dt;
+        if (c.turnElapsed >= 0.48f) {
+          c.turning = false;
+          c.turnElapsed = 0.0f;
+        }
+      }
     }
   }
 
@@ -433,7 +465,8 @@ class Scene {
     for (const auto &c : creatures) {
       if (!c.active) continue;
       if (c.isCustom) {
-        drawCustomSprite(canvas, c);
+        if (c.isVectorCustom) drawCustomVector(canvas, c);
+        else drawCustomSprite(canvas, c);
       } else {
         drawBuiltinCreature(canvas, c, nightGlow);
       }
@@ -472,6 +505,140 @@ class Scene {
     // Small coral accents
     canvas.fillCircle(104, 193, 5, nightGlow ? 0x9018 : 0xF9A6);
     canvas.fillCircle(112, 194, 4, nightGlow ? 0x7014 : 0xFB4A);
+  }
+
+  static inline uint16_t add565(uint16_t dst, uint16_t src) {
+    uint32_t r = ((dst >> 11) & 31u) + ((src >> 11) & 31u);
+    uint32_t g = ((dst >> 5) & 63u) + ((src >> 5) & 63u);
+    uint32_t b = (dst & 31u) + (src & 31u);
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+  }
+
+  static inline uint16_t blend25Swar(uint16_t dst, uint16_t src) {
+    const uint16_t d75 = dst - ((dst >> 2) & 0x39E7u);
+    const uint16_t s25 = (src >> 2) & 0x39E7u;
+    return static_cast<uint16_t>(d75 + s25);
+  }
+
+  static inline void putAddPx(uint16_t *buf, int x, int y, uint16_t col) {
+    constexpr int W = Aquarium::kSize;
+    if (static_cast<unsigned>(x) >= W || static_cast<unsigned>(y) >= W) return;
+    buf[y * W + x] = add565(buf[y * W + x], col);
+  }
+
+  static void drawNeonSeg(uint16_t *buf, int x0, int y0, int x1, int y1, uint16_t outerC, uint16_t coreC) {
+    int dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    const bool horiz = dx >= -dy;
+    while (true) {
+      putAddPx(buf, x0, y0, coreC);
+      if (horiz) {
+        putAddPx(buf, x0, y0 - 1, outerC);
+        putAddPx(buf, x0, y0 + 1, outerC);
+      } else {
+        putAddPx(buf, x0 - 1, y0, outerC);
+        putAddPx(buf, x0 + 1, y0, outerC);
+      }
+      if (x0 == x1 && y0 == y1) break;
+      const int e2 = err << 1;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+
+  void drawCustomVector(GFXcanvas16 &canvas, const Creature &c) {
+    if (c.customSlot < 0 || c.customSlot >= kMaxCreatures) return;
+    const auto &vf = customVectors[c.customSlot];
+    if (vf.strokeCount == 0) return;
+
+    uint16_t *buf = canvas.getBuffer();
+    if (!buf) return;
+
+    constexpr int W = Aquarium::kSize;
+    const float u = c.turning ? std::max(0.0f, std::min(1.0f, c.turnElapsed / 0.48f)) : 0.0f;
+    const float easeU = u * u * (3.0f - 2.0f * u);
+    const float headYaw = c.turning ? 3.14159265f * easeU : 0.0f;
+    const float sinHead = reef::fastSin(headYaw);
+    const int dir = c.turning ? c.turnFrom : (c.right ? 1 : -1);
+    const float scale = 0.21f * c.growth;
+    const float qToLocal = vf.coordRange / 127.0f;
+
+    float px[CustomFishStore::kMaxVectorVerts];
+    float py[CustomFishStore::kMaxVectorVerts];
+    int cuts[48];
+
+    for (uint8_t s = 0; s < vf.strokeCount; ++s) {
+      const auto &st = vf.strokes[s];
+      const int n = st.ptCount;
+      if (n < 2) continue;
+
+      for (int i = 0; i < n; ++i) {
+        const float lx = vf.vx[st.ptOffset + i] * qToLocal;
+        const float ly = vf.vy[st.ptOffset + i] * qToLocal;
+        const float rear = std::max(0.0f, std::min(1.0f, (86.0f - lx) / 178.0f));
+        const float bend = (0.35f + 8.6f * rear * rear) * reef::fastSin(c.phase - 5.1f * rear);
+        const float qy = ly + bend;
+        const float localYaw = c.turning
+            ? std::max(0.0f, std::min(3.14159265f, headYaw - rear * 0.72f * sinHead))
+            : 0.0f;
+        const float cosY = reef::fastCos(localYaw);
+        const float sinY = reef::fastSin(localYaw);
+        const float rawX = lx * scale * dir;
+        const float persp = 240.0f / std::max(110.0f, 240.0f - rawX * sinY * 0.8f);
+        px[i] = c.x + rawX * cosY * persp;
+        py[i] = c.y + qy * scale * persp;
+      }
+
+      const bool closed = (st.styleByte & 0x10u) != 0;
+      const bool filled = (st.styleByte & 0x20u) != 0;
+
+      // Full-line SWAR 25% alpha fill (zero LUT overhead, no interlace banding)
+      if (filled && n >= 3) {
+        int minY = W, maxY = 0;
+        for (int i = 0; i < n; ++i) {
+          const int iy = static_cast<int>(py[i]);
+          if (iy < minY) minY = iy;
+          if (iy > maxY) maxY = iy;
+        }
+        minY = std::max(0, minY);
+        maxY = std::min(W - 1, maxY);
+        for (int y = minY; y <= maxY; ++y) {
+          const float fy = static_cast<float>(y) + 0.5f;
+          int cnt = 0;
+          for (int i = 0, j = n - 1; i < n; j = i++) {
+            if ((py[j] > fy) != (py[i] > fy)) {
+              if (cnt < 48) {
+                cuts[cnt++] = static_cast<int>(px[j] + (fy - py[j]) * (px[i] - px[j]) / (py[i] - py[j]));
+              }
+            }
+          }
+          std::sort(cuts, cuts + cnt);
+          uint16_t *row = buf + y * W;
+          for (int i = 0; i + 1 < cnt; i += 2) {
+            const int x0 = std::max(0, cuts[i]);
+            const int x1 = std::min(W - 1, cuts[i + 1]);
+            for (int x = x0; x <= x1; ++x) {
+              row[x] = blend25Swar(row[x], st.color565);
+            }
+          }
+        }
+      }
+
+      // Dual-layer neon Bresenham (outer 25% dim halo + inner bright core, saturating add)
+      const uint16_t outerC = (st.color565 >> 2) & 0x39E7u;
+      for (int i = 1; i < n; ++i) {
+        drawNeonSeg(buf, static_cast<int>(px[i - 1]), static_cast<int>(py[i - 1]),
+                    static_cast<int>(px[i]), static_cast<int>(py[i]), outerC, st.color565);
+      }
+      if (closed && n >= 3) {
+        drawNeonSeg(buf, static_cast<int>(px[n - 1]), static_cast<int>(py[n - 1]),
+                    static_cast<int>(px[0]), static_cast<int>(py[0]), outerC, st.color565);
+      }
+    }
   }
 
   void drawCustomSprite(GFXcanvas16 &canvas, const Creature &c) {

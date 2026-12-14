@@ -188,14 +188,21 @@ export class VectorDrawer {
 
 export function loadSavedVectorFish() {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((item) => (
+      item && typeof item === 'object' &&
+      typeof item.id === 'string' && item.id.length > 0 &&
+      Array.isArray(item.vectors) && item.vectors.length > 0 &&
+      item.vectors.every((v) => v && Array.isArray(v.points) && v.points.length >= 2)
+    ));
   } catch {
     return [];
   }
 }
 
 export function saveVectorFish(fishObj) {
-  const list = loadSavedVectorFish();
+  const list = loadSavedVectorFish().filter((f) => f.id !== fishObj.id);
   list.unshift(fishObj);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 24)));
   return list;
@@ -205,4 +212,151 @@ export function deleteVectorFish(id) {
   const list = loadSavedVectorFish().filter((f) => f.id !== id);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
   return list;
+}
+
+// --- .vfish Binary Compression & Serialization (< 500B for ESP32-S3) ---
+const VFISH_MAX_STROKES = 12;
+const VFISH_MAX_VERTS = 100;
+const VFISH_COORD_RANGE = 100.0;
+
+function perpDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function douglasPeucker(pts, eps) {
+  if (pts.length <= 2) return pts.slice();
+  let maxD = -1, idx = 0;
+  const end = pts.length - 1;
+  for (let i = 1; i < end; i++) {
+    const d = perpDist(pts[i], pts[0], pts[end]);
+    if (d > maxD) { maxD = d; idx = i; }
+  }
+  if (maxD > eps) {
+    const left = douglasPeucker(pts.slice(0, idx + 1), eps);
+    const right = douglasPeucker(pts.slice(idx), eps);
+    return left.slice(0, -1).concat(right);
+  }
+  return [pts[0], pts[end]];
+}
+
+// Closed-loop-safe simplification: split at farthest vertex so closed contours never collapse
+function simplifyStroke(pts, eps, closed) {
+  if (!closed || pts.length <= 4) return douglasPeucker(pts, eps);
+  const isLoop = Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 3.0;
+  if (!isLoop) return douglasPeucker(pts, eps);
+  let farIdx = 1, maxD = -1;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = Math.hypot(pts[i].x - pts[0].x, pts[i].y - pts[0].y);
+    if (d > maxD) { maxD = d; farIdx = i; }
+  }
+  return douglasPeucker(pts.slice(0, farIdx + 1), eps).slice(0, -1).concat(douglasPeucker(pts.slice(farIdx), eps));
+}
+
+function hexToRgb565(hex) {
+  const m = String(hex || '#3ee8ff').replace('#', '');
+  const n = parseInt(m.length === 3 ? m.split('').map((c) => c + c).join('') : m, 16) || 0x3ee8ff;
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+}
+
+function crc16Ccitt(bytes, startOffset) {
+  let crc = 0xFFFF;
+  for (let i = startOffset; i < bytes.length; i++) {
+    crc ^= bytes[i] << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+    }
+  }
+  return crc;
+}
+
+/**
+ * Compresses & packs a normalized vector fish into the .vfish binary protocol:
+ * Header (28B): magic("VFSH") + ver(1) + flags(1) + layer(1) + strokeCount(1)
+ *               + coordRange_x10(u16 LE) + name(16B UTF-8) + crc16(u16 LE over payload)
+ * Stroke (4B + 2*N B): rgb565(u16 LE) + styleByte(width4b|closed1b|fill1b|glow2b) + ptCount(u8) + int8_t[x,y]...
+ */
+export function packVfishBinary(fishObj) {
+  const raw = Array.isArray(fishObj?.vectors) ? fishObj.vectors : [];
+  if (!raw.length) throw new Error('手绘鱼不包含有效笔画');
+
+  let kept = raw.filter((s) => s && Array.isArray(s.points) && s.points.length >= 2);
+  if (kept.length > VFISH_MAX_STROKES) {
+    const score = (s) => {
+      let len = 0;
+      for (let i = 1; i < s.points.length; i++) {
+        len += Math.hypot(s.points[i].x - s.points[i - 1].x, s.points[i].y - s.points[i - 1].y);
+      }
+      return len + (s.style?.closed ? 50 : 0);
+    };
+    kept = [kept[0], ...kept.slice(1).sort((a, b) => score(b) - score(a)).slice(0, VFISH_MAX_STROKES - 1)];
+  }
+
+  let eps = 1.8;
+  let packedStrokes = [];
+  for (let iter = 0; iter < 12; iter++) {
+    packedStrokes = kept.map((s) => {
+      const closed = Boolean(s.style?.closed || s.style?.fill);
+      const simp = simplifyStroke(s.points, eps, closed);
+      const qpts = simp.map((p) => ({
+        qx: Math.max(-127, Math.min(127, Math.round((p.x / VFISH_COORD_RANGE) * 127))),
+        qy: Math.max(-127, Math.min(127, Math.round((p.y / VFISH_COORD_RANGE) * 127))),
+      }));
+      return { style: s.style || {}, closed, qpts };
+    });
+    const totalVerts = packedStrokes.reduce((a, s) => a + s.qpts.length, 0);
+    if (totalVerts <= VFISH_MAX_VERTS) break;
+    eps *= 1.32;
+  }
+
+  // Hard cap vertices in degenerate cases
+  let totalVerts = 0;
+  for (const s of packedStrokes) {
+    const avail = Math.max(2, VFISH_MAX_VERTS - totalVerts);
+    if (s.qpts.length > avail) s.qpts = s.qpts.slice(0, avail);
+    totalVerts += s.qpts.length;
+  }
+
+  const totalBytes = 28 + packedStrokes.reduce((a, s) => a + 4 + s.qpts.length * 2, 0);
+  const buf = new Uint8Array(totalBytes);
+  const dv = new DataView(buf.buffer);
+
+  // Header
+  buf[0] = 0x56; buf[1] = 0x46; buf[2] = 0x53; buf[3] = 0x48; // "VFSH"
+  buf[4] = 1; // version
+  buf[5] = 0; // flags
+  buf[6] = Math.min(2, Math.max(0, fishObj.layer || 0));
+  buf[7] = packedStrokes.length;
+  dv.setUint16(8, Math.round(VFISH_COORD_RANGE * 10), true);
+
+  const nameBytes = new TextEncoder().encode(String(fishObj.name || '手绘鱼')).slice(0, 15);
+  buf.set(nameBytes, 10);
+
+  let off = 28;
+  for (const s of packedStrokes) {
+    const c565 = hexToRgb565(s.style.color);
+    const wNibble = Math.max(1, Math.min(15, Math.round((s.style.width || 1.8) * 3)));
+    const glowBits = Math.min(3, Math.round((s.style.glow ?? 8) / 4));
+    const styleByte = (wNibble & 0x0F) | (s.closed ? 0x10 : 0) | (s.style.fill ? 0x20 : 0) | ((glowBits & 0x03) << 6);
+    dv.setUint16(off, c565, true);
+    buf[off + 2] = styleByte;
+    buf[off + 3] = s.qpts.length;
+    off += 4;
+    for (const q of s.qpts) {
+      dv.setInt8(off++, q.qx);
+      dv.setInt8(off++, q.qy);
+    }
+  }
+
+  const crc = crc16Ccitt(buf, 28);
+  dv.setUint16(26, crc, true);
+
+  let hex = '';
+  for (let i = 0; i < buf.length; i++) hex += buf[i].toString(16).padStart(2, '0');
+
+  return { bytes: buf, hex, byteLength: buf.length, strokeCount: packedStrokes.length, vertexCount: totalVerts, eps };
 }

@@ -4,22 +4,26 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>
 #include <Preferences.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
 #include "Aquarium.h"
 #include "SceneCatalog.h"
 #include "SymbolScene.h"
 #include "DandelionScene.h"
 #if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(AQUARIUM_C3_SCENE_TEST)
 #define AQUARIUM_EXTENDED_SCENES 1
+#if !defined(AQUARIUM_S3_DUAL_OTA)
 #include "BotanicalScene.h"
+#include "PrismChaseScene.h"
+#include "PlanetScene.h"
+#endif
 #include "CosmosScene.h"
 #include "EarthMoonScene.h"
 #include "SolarSystemScene.h"
-#include "PrismChaseScene.h"
-#include "PlanetScene.h"
 #endif
 #include "ReefScene.h"
 #include "NetServices.h"
@@ -64,8 +68,10 @@ holidayTree::Scene holidayTreeScene;
 cosmos::Scene cosmosScene;
 earthmoon::Scene earthMoonScene;
 solar::Scene solarSystemScene;
+#if !defined(AQUARIUM_S3_DUAL_OTA)
 prismChase::Scene jellyfishChaseScene;
 planets::Scene planetScene;
+#endif
 #endif
 const SceneInfo *activeScene = findScene(BOOT_SCENE_ID);
 Preferences settings;
@@ -77,6 +83,11 @@ bool wifiReady = false;
 bool inverted = true;
 bool mirrored = false;
 uint8_t rotation = 0;
+uint8_t backlightPct = 100;
+bool otaHasError = false;
+String otaErrorMsg;
+bool otaRebootPending = false;
+uint32_t otaRebootAt = 0;
 char apName[28] = {};
 String apPassword;
 uint32_t infoUntil = 0;
@@ -97,7 +108,23 @@ bool activeUntil(uint32_t deadline) {
   return deadline != 0 && static_cast<int32_t>(deadline - millis()) > 0;
 }
 
+void applyBacklight(bool sleeping) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(AQUARIUM_C3_SCENE_TEST)
+  const uint8_t duty = sleeping ? 0 : static_cast<uint8_t>((static_cast<uint16_t>(backlightPct) * 255u) / 100u);
+  ledcWrite(PIN_BL, duty);
+#else
+  (void)sleeping;
+#endif
+}
+
+void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+}
+
 void sendError(int code, const char *message) {
+  sendCorsHeaders();
   String json = "{\"ok\":false,\"error\":\"";
   json += message;
   json += "\"}";
@@ -105,6 +132,7 @@ void sendError(int code, const char *message) {
 }
 
 void sendOk() {
+  sendCorsHeaders();
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -226,6 +254,7 @@ void configureRoutes() {
       "\"sta_connected\":%s,\"sta_ssid\":%s,\"ip\":%s,\"mdns\":\"cyberfish.local\","
       "\"show_clock\":%s,\"day_night\":%s,\"weather_enabled\":%s,\"is_raining\":%s,\"temp_c\":%.1f,\"weather_code\":%d,"
       "\"sleep_enabled\":%s,\"sleep_start\":%u,\"sleep_end\":%u,\"tree_theme\":%u,\"city_name\":%s,"
+      "\"brightness\":%u,\"ota_ready\":true,"
       "\"firmware_version\":\"%s\",\"sim_ms\":%.2f,\"draw_ms\":%.2f,\"spi_ms\":%.2f,"
       "\"background_ms\":%.2f,\"animals_ms\":%.2f,\"dropped_ms\":%lu,"
       "\"board_name\":\"%s\",\"cpu_mhz\":%lu,\"flash_bytes\":%lu,\"psram_bytes\":%lu}",
@@ -241,10 +270,12 @@ void configureRoutes() {
       netServices.temperatureC, netServices.weatherCode,
       netServices.sleepEnabled ? "true" : "false", netServices.sleepStartHour, netServices.sleepEndHour,
       holidayTreeScene.theme, cityJson.c_str(),
+      backlightPct,
       FIRMWARE_VERSION,timing.simMs,timing.drawMs,timing.spiMs,
       timing.backgroundMs,timing.animalsMs,static_cast<unsigned long>(timing.droppedMs),
       BOARD_NAME,static_cast<unsigned long>(getCpuFrequencyMhz()),
       static_cast<unsigned long>(ESP.getFlashChipSize()),static_cast<unsigned long>(ESP.getPsramSize()));
+    sendCorsHeaders();
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json", response);
   });
@@ -266,6 +297,7 @@ void configureRoutes() {
       response += '}';
     }
     response += "]}";
+    sendCorsHeaders();
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json; charset=utf-8", response);
   });
@@ -277,6 +309,7 @@ void configureRoutes() {
     if (!selected) { sendError(404, "场景不存在，请刷新场景列表。"); return; }
     if (!preferencesReady) { sendError(503, "设置存储不可用，暂时无法切换场景。"); return; }
     if (selected==activeScene) {
+      sendCorsHeaders();
       server.send(200, "application/json", String("{\"ok\":true,\"scene_id\":")+jsonText(selected->id)+"}");
       return;
     }
@@ -292,6 +325,7 @@ void configureRoutes() {
     // Switching changes the style/layout, not food or feeding history.
     testUntil=0; infoUntil=0;
     testWasDrawn=true;
+    sendCorsHeaders();
     server.send(200, "application/json", String("{\"ok\":true,\"scene_id\":")+jsonText(selected->id)+"}");
   });
   server.on("/api/feed", HTTP_POST, []() {
@@ -328,6 +362,7 @@ void configureRoutes() {
       res += '}';
     }
     res += "]}";
+    sendCorsHeaders();
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json; charset=utf-8", res);
   });
@@ -345,6 +380,7 @@ void configureRoutes() {
     String res = "{\"ok\":true,\"active_list\":";
     res += jsonText(ecoReefScene.activeSpecList.c_str());
     res += '}';
+    sendCorsHeaders();
     server.send(200, "application/json; charset=utf-8", res);
   });
   server.on("/api/fish/custom", HTTP_GET, []() {
@@ -355,9 +391,11 @@ void configureRoutes() {
       res += "{\"id\":"; res += jsonText(list[i].id.c_str());
       res += ",\"name\":"; res += jsonText(list[i].name.c_str());
       res += ",\"layer\":"; res += String(list[i].layer);
+      res += ",\"type\":"; res += list[i].isVector ? "\"vector\"" : "\"pixel\"";
       res += '}';
     }
     res += "]}";
+    sendCorsHeaders();
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json; charset=utf-8", res);
   });
@@ -365,32 +403,56 @@ void configureRoutes() {
     String id = server.arg("id");
     String name = server.arg("name");
     const uint8_t layer = static_cast<uint8_t>(server.arg("layer").toInt());
-    const String hex = server.arg("pixels");
-    if (hex.length() != CustomFishStore::kPixelCount * 4) {
-      sendError(400, "像素数据格式错误（需 32x32 RGB565）。"); return;
-    }
+    auto hexNib = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    };
     if (id.isEmpty()) {
       char buf[16];
       snprintf(buf, sizeof(buf), "f%lu", static_cast<unsigned long>(millis() % 1000000));
       id = buf;
     }
+    if (server.arg("format") == "vfish" || server.hasArg("vfish")) {
+      const String vhex = server.arg("vfish");
+      const size_t blen = vhex.length() / 2;
+      if ((vhex.length() & 1) != 0 || blen < 28 || blen > CustomFishStore::kMaxVfishBytes) {
+        sendError(400, "矢量鱼数据长度无效（需 28~512 字节 .vfish）。"); return;
+      }
+      uint8_t vbuf[CustomFishStore::kMaxVfishBytes];
+      for (size_t i = 0; i < blen; ++i) {
+        const int hi = hexNib(vhex[i * 2]), lo = hexNib(vhex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) { sendError(400, "矢量鱼十六进制编码无效。"); return; }
+        vbuf[i] = static_cast<uint8_t>((hi << 4) | lo);
+      }
+      if (!customFishStore.saveVector(id, vbuf, blen)) {
+        sendError(400, "矢量鱼校验失败或已达上限（最多 24 条）。"); return;
+      }
+      String res = "{\"ok\":true,\"id\":"; res += jsonText(id.c_str());
+      res += ",\"type\":\"vector\",\"bytes\":"; res += String(blen); res += '}';
+      sendCorsHeaders();
+      server.send(200, "application/json; charset=utf-8", res);
+      return;
+    }
+    const String hex = server.arg("pixels");
+    if (hex.length() != CustomFishStore::kPixelCount * 4) {
+      sendError(400, "像素数据格式错误（需 32x32 RGB565 或 .vfish 矢量数据）。"); return;
+    }
     if (name.isEmpty()) name = "手绘小鱼";
     uint16_t pixels[CustomFishStore::kPixelCount];
-    auto hexNib = [](char c) -> int {
-      if (c >= '0' && c <= '9') return c - '0';
-      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-      return 0;
-    };
     for (int i = 0; i < CustomFishStore::kPixelCount; ++i) {
       const int o = i * 4;
-      pixels[i] = static_cast<uint16_t>((hexNib(hex[o]) << 12) | (hexNib(hex[o + 1]) << 8) |
-                                        (hexNib(hex[o + 2]) << 4) | hexNib(hex[o + 3]));
+      const int n0 = std::max(0, hexNib(hex[o])), n1 = std::max(0, hexNib(hex[o + 1]));
+      const int n2 = std::max(0, hexNib(hex[o + 2])), n3 = std::max(0, hexNib(hex[o + 3]));
+      pixels[i] = static_cast<uint16_t>((n0 << 12) | (n1 << 8) | (n2 << 4) | n3);
     }
     if (!customFishStore.save(id, name, layer, pixels)) {
       sendError(500, "保存失败（最多保存 24 条手绘鱼）。"); return;
     }
-    String res = "{\"ok\":true,\"id\":"; res += jsonText(id.c_str()); res += '}';
+    String res = "{\"ok\":true,\"id\":"; res += jsonText(id.c_str());
+    res += ",\"type\":\"pixel\"}";
+    sendCorsHeaders();
     server.send(200, "application/json; charset=utf-8", res);
   });
   server.on("/api/fish/custom/delete", HTTP_POST, []() {
@@ -425,6 +487,7 @@ void configureRoutes() {
     }
     WiFi.scanDelete();
     res += "]}";
+    sendCorsHeaders();
     server.send(200, "application/json; charset=utf-8", res);
   });
   server.on("/api/wifi/save", HTTP_POST, []() {
@@ -485,7 +548,74 @@ void configureRoutes() {
     infoWasDrawn = false; testWasDrawn = false;
     sendOk();
   });
-  server.onNotFound([]() { sendError(404, "找不到这个接口。"); });
+  server.on("/api/brightness", HTTP_POST, []() {
+    if (!server.hasArg("value")) { sendError(400, "缺少亮度参数 value (10~100)。"); return; }
+    const int v = server.arg("value").toInt();
+    backlightPct = static_cast<uint8_t>(std::max(10, std::min(100, v)));
+    if (preferencesReady) settings.putUChar("bl_pct", backlightPct);
+    applyBacklight(netServices.displaySleeping);
+    sendCorsHeaders();
+    server.send(200, "application/json", String("{\"ok\":true,\"brightness\":") + String(backlightPct) + "}");
+  });
+  server.on("/api/ota", HTTP_POST, []() {
+    sendCorsHeaders();
+    if (otaHasError || Update.hasError()) {
+      const String msg = otaErrorMsg.isEmpty() ? String(Update.errorString()) : otaErrorMsg;
+      server.send(400, "application/json; charset=utf-8", String("{\"ok\":false,\"error\":") + jsonText(msg.c_str()) + "}");
+    } else {
+      server.send(200, "application/json", "{\"ok\":true,\"reboot\":true}");
+      otaRebootPending = true;
+      otaRebootAt = millis() + 450;
+    }
+  }, []() {
+    HTTPUpload &upload = server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+      otaHasError = false;
+      otaErrorMsg = "";
+      const esp_partition_t *nextPart = esp_ota_get_next_update_partition(nullptr);
+      if (!nextPart) {
+        otaHasError = true;
+        otaErrorMsg = "未找到可用的 OTA 备用分区，请先通过 USB 串口刷入双 OTA 分区表。";
+        return;
+      }
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+        otaHasError = true;
+        otaErrorMsg = String("OTA 初始化失败: ") + Update.errorString();
+      }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+      if (otaHasError) return;
+      if (upload.totalSize == 0 && upload.currentSize > 0 && upload.buf[0] != 0xE9) {
+        otaHasError = true;
+        otaErrorMsg = "固件魔数校验失败（非有效 ESP32 .bin 镜像），已中止防变砖。";
+        Update.abort();
+        return;
+      }
+      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        otaHasError = true;
+        otaErrorMsg = String("OTA 写入失败: ") + Update.errorString();
+        Update.abort();
+      }
+    } else if (upload.status == UPLOAD_FILE_END) {
+      if (otaHasError) return;
+      if (!Update.end(true)) {
+        otaHasError = true;
+        otaErrorMsg = String("OTA 校验失败: ") + Update.errorString();
+      }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+      Update.abort();
+      otaHasError = true;
+      otaErrorMsg = "OTA 上传被中断。";
+    }
+  });
+  server.onNotFound([]() {
+    if (server.method() == HTTP_OPTIONS) {
+      sendCorsHeaders();
+      server.sendHeader("Access-Control-Max-Age", "86400");
+      server.send(204, "text/plain", "");
+      return;
+    }
+    sendError(404, "找不到这个接口。");
+  });
   server.begin();
 }
 
@@ -511,18 +641,20 @@ void renderAquarium() {
   } else if (activeScene->style == SceneStyle::Dandelion) {
     renderDandelionScene(frame);
 #if defined(AQUARIUM_EXTENDED_SCENES)
+#if !defined(AQUARIUM_S3_DUAL_OTA)
   } else if (activeScene->style == SceneStyle::Botanical) {
     renderBotanicalScene(frame,activeScene->assetIndex);
+  } else if (activeScene->style == SceneStyle::JellyfishChase) {
+    jellyfishChaseScene.render(frame.getBuffer());
+  } else if (activeScene->style == SceneStyle::Planet) {
+    planetScene.render(frame,unsigned(activeScene->assetIndex));
+#endif
   } else if (activeScene->style == SceneStyle::Cosmos) {
     cosmosScene.render(frame);
   } else if (activeScene->style == SceneStyle::EarthMoon) {
     earthMoonScene.render(frame);
   } else if (activeScene->style == SceneStyle::SolarSystem) {
     solarSystemScene.render(frame);
-  } else if (activeScene->style == SceneStyle::JellyfishChase) {
-    jellyfishChaseScene.render(frame.getBuffer());
-  } else if (activeScene->style == SceneStyle::Planet) {
-    planetScene.render(frame,unsigned(activeScene->assetIndex));
 #endif
   } else {
     frame.fillScreen(0);
@@ -534,7 +666,11 @@ void renderAquarium() {
     else fullScreenFrame::expand<prismChase::kRenderSize>(pixels);
   } else if(screenSize!=VIEW_SIZE)fullScreenFrame::expand(pixels);
 #elif defined(CONFIG_IDF_TARGET_ESP32S3)
+#if defined(AQUARIUM_S3_DUAL_OTA)
+  fullScreenFrame::expand(pixels);
+#else
   if(activeScene->style!=SceneStyle::JellyfishChase)fullScreenFrame::expand(pixels);
+#endif
 #endif
   if (mirrored) {
     for (int y=0; y<screenSize; ++y)
@@ -574,10 +710,11 @@ void setup() {
     mirrored = (packed & 8) != 0;
     const String savedScene = settings.getString("scene", "");
     activeScene=&restoreScene(savedScene.c_str(), *activeScene);
+    backlightPct = std::max<uint8_t>(10, std::min<uint8_t>(100, settings.getUChar("bl_pct", 100)));
   }
-#if defined(AQUARIUM_C3_SCENE_TEST)
-  pinMode(PIN_BL, OUTPUT);
-  digitalWrite(PIN_BL, LOW);
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(AQUARIUM_C3_SCENE_TEST)
+  ledcAttach(PIN_BL, 5000, 8);
+  ledcWrite(PIN_BL, 0);
 #endif
   SPI.begin(PIN_SCK, -1, PIN_MOSI, PIN_CS);
   display.init(240,240);
@@ -585,9 +722,7 @@ void setup() {
   display.setRotation(rotation);
   display.invertDisplay(inverted);
   display.fillScreen(ST77XX_BLACK);
-#if defined(AQUARIUM_C3_SCENE_TEST)
-  digitalWrite(PIN_BL, HIGH);
-#endif
+  applyBacklight(false);
 #if defined(AQUARIUM_EXTENDED_SCENES)
   frameReady=frame.begin(screenSize*screenSize);
 #if defined(AQUARIUM_C3_SCENE_TEST)
@@ -621,6 +756,7 @@ void setup() {
                 static_cast<unsigned long>(ESP.getPsramSize()));
   if(IS_S3&&!psramFound())Serial.println("PSRAM unavailable: verify N8R8 board and OPI PSRAM setting. Aquarium uses internal RAM.");
   startNetwork();
+  esp_ota_mark_app_valid_cancel_rollback();
   startInfo();
   // Show only connection details at boot; the test chart remains manually available.
   showInfo();
@@ -631,6 +767,9 @@ void setup() {
 }
 
 void loop() {
+  if (otaRebootPending && static_cast<int32_t>(millis() - otaRebootAt) >= 0) {
+    ESP.restart();
+  }
   if (!frameReady) { delay(100); return; }
   if (wifiReady) server.handleClient();
   netServices.update();
@@ -638,6 +777,8 @@ void loop() {
   const bool wantSleep = netServices.shouldSleepNow() && !activeUntil(infoUntil) && !activeUntil(testUntil);
   if (wantSleep != netServices.displaySleeping) {
     netServices.displaySleeping = wantSleep;
+    applyBacklight(wantSleep);
+    // Keep software display blanking fallback for hardware where BL is still wired to 3V3
     display.enableDisplay(!wantSleep);
     if (wantSleep) display.fillScreen(ST77XX_BLACK);
     else frameRefresh.invalidate();
@@ -659,8 +800,10 @@ void loop() {
   else if (activeScene->style == SceneStyle::Cosmos) cosmosScene.update(elapsed);
   else if (activeScene->style == SceneStyle::EarthMoon) earthMoonScene.update(elapsed);
   else if (activeScene->style == SceneStyle::SolarSystem) solarSystemScene.update(elapsed);
+#if !defined(AQUARIUM_S3_DUAL_OTA)
   else if (activeScene->style == SceneStyle::JellyfishChase) jellyfishChaseScene.update(elapsed);
   else if (activeScene->style == SceneStyle::Planet) planetScene.update(elapsed);
+#endif
 #endif
   lastSimUs=micros()-simStarted;
   if (activeUntil(testUntil)) {
