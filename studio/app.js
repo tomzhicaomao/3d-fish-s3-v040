@@ -1,13 +1,17 @@
-import { NeonPainter, FluidSwimmer, TAU, clamp } from './engine/neon-renderer.js';
-import { SPECIES_CATALOG, CURATED_PRESETS, renderNeonJelly, renderNeonBenthic, renderSpeciesThumbnail, renderClassicRay, renderNeonTurtle } from './engine/species-catalog.js';
-import { DECOR_THEMES, renderReefDecorBack, renderReefDecorFront } from './engine/reef-decor.js';
+import { NeonPainter, TAU, clamp } from './engine/neon-renderer.js';
+import { SPECIES_CATALOG, CURATED_PRESETS, renderSpeciesThumbnail } from './engine/species-catalog.js';
+import { DECOR_THEMES } from './engine/reef-decor.js';
 import { HolidayTreeScene } from './engine/holiday-tree.js';
 import { VectorDrawer, loadSavedVectorFish, saveVectorFish, deleteVectorFish, packVfishBinary } from './engine/vector-drawer.js';
+import { BioLabSession } from './engine/bio-lab.js';
+import { LAB_ROSTER_IDS } from './engine/bio-behavior.js';
+import { renderCatalogThumbnail } from './engine/bio-anatomy-catalog.js';
 
 const $ = (id) => document.getElementById(id);
 
 // Simulation state
 let activeScene = 'reef'; // 'reef' | 'tree'
+let viewMode = 'flat'; // 'flat' | 'prism' | 'quad'
 let activeDecor = 'lush_grass';
 let glowBoost = 1.05;
 let speedBoost = 1.18;
@@ -18,9 +22,8 @@ let holoStdMode = false;
 let autoRotateMode = 'off';
 let autoRotateTimer = 0;
 let tapRipples = [];
-let activeIds = [...CURATED_PRESETS[0].items];
+let activeIds = [...LAB_ROSTER_IDS];
 let savedVectors = loadSavedVectorFish();
-let swimmers = [];
 let foods = [];
 let bubbles = Array.from({ length: 14 }, () => ({
   x: 16 + Math.random() * 208,
@@ -33,6 +36,8 @@ let fountainUntil = 0;
 
 const world = { time: 0, cx: 0.15, cy: 0, tx: 0.25, nextCurrent: 5, meals: 0 };
 const holidayScene = new HolidayTreeScene();
+const bioLab = new BioLabSession();
+window.__bioLab = bioLab;
 
 function findSpec(token) {
   if (token.startsWith('vec_')) {
@@ -42,12 +47,9 @@ function findSpec(token) {
 }
 
 function rebuildSwimmers() {
-  swimmers = [];
-  activeIds.forEach((id, idx) => {
-    const spec = findSpec(id);
-    if (spec) swimmers.push(new FluidSwimmer(spec, spec.vectors, idx, activeIds.length));
-  });
-  $('activeCount').textContent = swimmers.length;
+  const specs = activeIds.map((id) => findSpec(id)).filter(Boolean);
+  bioLab.loadSpecs(specs);
+  $('activeCount').textContent = bioLab.eco.agents.length;
   renderSpeciesGrid();
 }
 
@@ -121,15 +123,13 @@ function updateReef(dt) {
     if (tapRipples[i].alpha <= 0) tapRipples.splice(i, 1);
   }
 
-  for (const s of swimmers) {
-    s.step(dt, world.time, world, swimmers, foods, speedBoost);
-  }
+  bioLab.step(dt, world, foods, speedBoost);
 }
 
 function triggerGlassTapAt(tx = 120, ty = 115) {
   tapRipples.push({ x: tx, y: ty, r: 4, alpha: 0.95 });
   tapRipples.push({ x: tx, y: ty, r: 1, alpha: 0.65 });
-  for (const s of swimmers) s.triggerGlassTap(tx, ty);
+  bioLab.triggerGlassTap(tx, ty);
 }
 
 function renderStage() {
@@ -143,30 +143,8 @@ function renderStage() {
   const painter = new NeonPainter(ctx, glowBoost);
 
   if (activeScene === 'reef') {
-    renderNeonReefBackground(painter, world.time);
-    for (const f of foods) {
-      painter.drawGlowDot(f.x, f.y, 1.8, f.sinking ? '#ffaa44' : '#ffe866', 0.95);
-    }
-    // Depth-sort swimmers back-to-front (+z far -> -z near) for natural 3D overlap
-    const sorted = [...swimmers].sort((a, b) => (b.z || 0) - (a.z || 0));
-    for (const s of sorted) {
-      if (s.layer === 1) renderNeonJelly(painter, s, world);
-      else if (s.layer === 2) renderNeonBenthic(painter, s, world.time);
-      else if (s.isClassicRay) renderClassicRay(painter, s, world);
-      else if (s.isNeonTurtle) renderNeonTurtle(painter, s, world);
-      else s.renderVectorFish(painter, s.customVector || s.spec.vectors, s.spec.primary, s.spec.accent || '#ffffff');
-    }
-    // Layer 3 foreground occlusion (subtle bottom tufts & pebbles)
-    renderReefDecorFront(painter, activeDecor, world.time, world);
-    // Acoustic shockwave ripples from glass tap
-    for (const rp of tapRipples) {
-      const ring = [];
-      for (let i = 0; i <= 24; i++) {
-        const a = (TAU * i) / 24;
-        ring.push({ x: rp.x + Math.cos(a) * rp.r, y: rp.y + Math.sin(a) * rp.r });
-      }
-      painter.drawStroke(ring, { color: '#7cf5ff', width: 1.1, alpha: rp.alpha, glow: 6, closed: true });
-    }
+    bioLab.setConfig({ prismQuad: viewMode === 'quad' });
+    bioLab.render(ctx, world, activeDecor, foods, bubbles, tapRipples, glowBoost, showRain ? rainDrops : null);
   } else {
     holidayScene.render(painter);
   }
@@ -244,7 +222,11 @@ function renderDecorChips() {
 function renderPresets() {
   const box = $('presetChips');
   box.innerHTML = '';
-  CURATED_PRESETS.forEach((p) => {
+  const allPresets = [
+    { id: 'bio_flagship_14', name: '三层生态旗舰 (14)', items: LAB_ROSTER_IDS },
+    ...CURATED_PRESETS,
+  ];
+  allPresets.forEach((p) => {
     const b = document.createElement('button');
     b.className = 'chip';
     b.textContent = p.name;
@@ -274,7 +256,7 @@ function renderSpeciesGrid() {
     thumb.className = 'spThumb';
     thumb.width = 112;
     thumb.height = 64;
-    renderSpeciesThumbnail(thumb, sp, NeonPainter);
+    renderCatalogThumbnail(thumb, sp, renderSpeciesThumbnail, NeonPainter);
 
     const meta = document.createElement('div');
     meta.className = 'spMeta';
@@ -303,7 +285,7 @@ function renderSpeciesGrid() {
         if (activeIds.length <= 1) return;
         activeIds = activeIds.filter((x) => x !== sp.id);
       } else {
-        if (activeIds.length >= 8) return;
+        if (activeIds.length >= 15) return;
         activeIds.push(sp.id);
       }
       setActiveScene('reef');
@@ -314,26 +296,77 @@ function renderSpeciesGrid() {
 }
 
 function setActiveScene(mode) {
-  activeScene = mode;
-  $('sceneReefBtn').classList.toggle('active', mode === 'reef');
-  $('sceneTreeBtn').classList.toggle('active', mode === 'tree');
-  $('reefQuickActions').style.display = mode === 'reef' ? 'flex' : 'none';
-  $('treeQuickActions').style.display = mode === 'tree' ? 'flex' : 'none';
-  $('stageHint').textContent = mode === 'reef'
-    ? '点击画面任意位置可直接投喂 · 1:1 复刻荧光鱼缸骨骼摆尾与 3D 透视转身'
+  activeScene = mode === 'tree' ? 'tree' : 'reef';
+  $('sceneReefBtn').classList.toggle('active', activeScene === 'reef');
+  $('sceneTreeBtn').classList.toggle('active', activeScene === 'tree');
+  $('reefQuickActions').style.display = activeScene === 'reef' ? 'flex' : 'none';
+  $('treeQuickActions').style.display = activeScene === 'tree' ? 'flex' : 'none';
+  $('stageHint').textContent = activeScene === 'reef'
+    ? '全 25 种图鉴已升级解剖微动 + 连续状态生态引擎 · 单击投喂，双击轻敲玻璃触发惊吓波与 C-start'
     : '点击画面任意位置即可定点发射菊花 / 垂柳 / 双环物理拖尾烟花！';
 }
 
-function setPrismView(isPrism) {
-  $('viewportWrap').classList.toggle('prism', isPrism);
-  ['viewFlatBtn', 'viewFlatBtn2'].forEach((id) => $(id).classList.toggle('active', !isPrism));
-  ['viewPrismBtn', 'viewPrismBtn2'].forEach((id) => $(id).classList.toggle('active', isPrism));
+function setPrismView(mode) {
+  const resolved = typeof mode === 'boolean' ? (mode ? 'prism' : 'flat') : mode;
+  viewMode = resolved;
+  $('viewportWrap').classList.toggle('prism', resolved === 'prism');
+  ['viewFlatBtn', 'viewFlatBtn2'].forEach((id) => $(id).classList.toggle('active', resolved === 'flat'));
+  ['viewPrismBtn', 'viewPrismBtn2'].forEach((id) => $(id).classList.toggle('active', resolved === 'prism'));
+  $('viewQuadBtn').classList.toggle('active', resolved === 'quad');
+  bioLab.setConfig({ prismQuad: resolved === 'quad' });
 }
 
 $('sceneReefBtn').onclick = () => setActiveScene('reef');
 $('sceneTreeBtn').onclick = () => setActiveScene('tree');
-$('viewFlatBtn').onclick = $('viewFlatBtn2').onclick = () => setPrismView(false);
-$('viewPrismBtn').onclick = $('viewPrismBtn2').onclick = () => setPrismView(true);
+$('viewFlatBtn').onclick = $('viewFlatBtn2').onclick = () => setPrismView('flat');
+$('viewPrismBtn').onclick = $('viewPrismBtn2').onclick = () => setPrismView('prism');
+$('viewQuadBtn').onclick = () => {
+  setActiveScene('reef');
+  setPrismView('quad');
+};
+
+// Bio-Lab A/B controls & 60s automated benchmark (acts directly on live main reef!)
+function bindAbChips(containerId, key) {
+  document.querySelectorAll(`#${containerId} button`).forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(`#${containerId} button`).forEach((x) => x.classList.remove('on'));
+      btn.classList.add('on');
+      bioLab.setConfig({ [key]: btn.dataset.val });
+    };
+  });
+}
+bindAbChips('abSoftChips', 'softMode');
+bindAbChips('abWakeChips', 'wakeMode');
+bindAbChips('abGlowChips', 'glowMode');
+
+$('labEnterBtn').onclick = () => {
+  activeIds = [...LAB_ROSTER_IDS];
+  setActiveScene('reef');
+  rebuildSwimmers();
+};
+$('labResetBtn').onclick = () => { setActiveScene('reef'); rebuildSwimmers(); };
+$('chkLabDebug').onchange = (e) => bioLab.setConfig({ debugOverlay: e.target.checked });
+$('chkLabSense').onchange = (e) => bioLab.setConfig({ debugSense: e.target.checked });
+$('chkLabLinks').onchange = (e) => bioLab.setConfig({ debugLinks: e.target.checked });
+$('chkLabWake').onchange = (e) => bioLab.setConfig({ debugWake: e.target.checked });
+
+$('labBenchBtn').onclick = () => {
+  setActiveScene('reef');
+  $('labReportBox').textContent = '正在执行当前阵容 60s (3600 帧) 渲染+物理采样…';
+  setTimeout(() => {
+    const rep = bioLab.runAutomatedReport({
+      durationSec: 60,
+      fps: 60,
+      renderCtx: $('stageCanvas').getContext('2d'),
+      activeDecor,
+      glowBoost,
+    });
+    rebuildSwimmers();
+    $('labReportBox').textContent = JSON.stringify(rep, null, 2);
+  }, 30);
+};
+window.__setStudioScene = setActiveScene;
+window.__setStudioView = setPrismView;
 
 $('feedFloatBtn').onclick = () => {
   for (let i = 0; i < 4; i++) foods.push({ x: 40 + Math.random() * 160, y: 20 + Math.random() * 14, sinking: false, active: true, age: 0 });
@@ -357,7 +390,7 @@ $('stageCanvas').addEventListener('pointerdown', (e) => {
   let x = ((e.clientX - r.left) * 240) / r.width;
   const y = ((e.clientY - r.top) * 240) / r.height;
   if (holoStdMode) x = 240 - x;
-  if (activeScene === 'reef') {
+  if (activeScene === 'reef' || activeScene === 'lab') {
     const now = performance.now();
     if (now - lastCanvasClick < 320) {
       triggerGlassTapAt(x, y);
@@ -462,7 +495,7 @@ function renderSavedVectors() {
     div.append(thumb, title, row);
     div.querySelector('.deploy').onclick = () => {
       if (!activeIds.includes(v.id)) {
-        if (activeIds.length >= 8) activeIds.pop();
+        if (activeIds.length >= 15) activeIds.pop();
         activeIds.push(v.id);
       }
       setActiveScene('reef');
@@ -499,7 +532,7 @@ $('saveDeployBtn').onclick = () => {
   const fish = drawer.exportNormalizedFish($('vecFishName').value.trim());
   if (!fish) return;
   savedVectors = saveVectorFish(fish);
-  if (activeIds.length >= 8) activeIds.pop();
+  if (activeIds.length >= 15) activeIds.pop();
   activeIds.push(fish.id);
   setActiveScene('reef');
   renderSavedVectors();

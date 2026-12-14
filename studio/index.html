@@ -391,6 +391,7 @@
     <div class="quickRow" id="reefQuickActions">
       <button id="viewFlatBtn" class="active">裸屏视图</button>
       <button id="viewPrismBtn">45° 全息棱镜</button>
+      <button id="viewQuadBtn">Prism 四分屏</button>
       <button id="feedFloatBtn" class="primary">浮水鱼粮</button>
       <button id="feedSinkBtn">沉底蟹粮</button>
       <button id="tapGlassBtn">轻敲玻璃</button>
@@ -439,6 +440,7 @@
   <section class="workPanel">
     <nav class="tabs">
       <button class="active" data-tab="eco">25种荧光图鉴</button>
+      <button data-tab="lab">生物力学 A/B</button>
       <button data-tab="tree">圣诞树烟花</button>
       <button data-tab="draw">荧光矢量手绘</button>
       <button data-tab="esp">ESP32 & OTA</button>
@@ -452,8 +454,52 @@
       <h3>一键审美预设（克制留白 · 黄金配比）</h3>
       <div class="chips" id="presetChips"></div>
 
-      <h3>自由搭配生物（同屏已选 <b id="activeCount">5</b> / 8，保持通透不杂乱）</h3>
+      <h3>自由搭配生物（同屏已选 <b id="activeCount">14</b> / 15，支持全 25 种解剖级生态引擎；同步 ESP32 自动裁剪至 8 条）</h3>
       <div class="speciesGrid" id="speciesGrid"></div>
+    </div>
+
+    <!-- Tab 2: Biomechanics & Cross-Layer Ecology A/B Lab -->
+    <div class="pane" id="pane-lab">
+      <h3>全图鉴生物力学与跨层生态控制台（已覆盖全部 25 种图鉴 + 手绘矢量鱼）</h3>
+      <div class="quickRow" style="margin-bottom:10px">
+        <button id="labEnterBtn" class="primary">加载 14 条三层旗舰阵容</button>
+        <button id="labResetBtn">重置当前阵容</button>
+        <button id="labBenchBtn">跑 60s 自动采样</button>
+      </div>
+
+      <h3>实验 A/B 切换（实时生效 · 对比手感与 P95 耗时）</h3>
+      <div class="formRow">
+        <span>1. 柔软鳍膜 / 触手</span>
+        <div class="chips" id="abSoftChips">
+          <button class="chip on" data-val="analytic">A: 解析相位滞后波</button>
+          <button class="chip" data-val="verlet">B: Verlet 弹簧链</button>
+        </div>
+      </div>
+      <div class="formRow">
+        <span>2. 非接触尾流场</span>
+        <div class="chips" id="abWakeChips">
+          <button class="chip on" data-val="vortex">A: 点涡 Rankine 核</button>
+          <button class="chip" data-val="grid">B: 16×16 粗网格速度场</button>
+        </div>
+      </div>
+      <div class="formRow">
+        <span>3. 辉光防过曝合成</span>
+        <div class="chips" id="abGlowChips">
+          <button class="chip on" data-val="layered">A: 分层透明能量预算</button>
+          <button class="chip" data-val="offscreen">B: 离屏单实体合成</button>
+        </div>
+      </div>
+
+      <h3>Debug Overlay（意图标签 / 感知圈 / 交互连线 / 尾流 / 帧耗时）</h3>
+      <div class="sliderRow" style="margin-bottom:10px">
+        <label><input type="checkbox" id="chkLabDebug"> 开启 Debug Overlay</label>
+        <label><input type="checkbox" id="chkLabSense" checked> 感知圈</label>
+        <label><input type="checkbox" id="chkLabLinks" checked> 交互连线</label>
+        <label><input type="checkbox" id="chkLabWake" checked> 尾流矢量</label>
+      </div>
+
+      <h3>60 秒自动化采样报告</h3>
+      <pre id="labReportBox" class="toast" style="white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px;max-height:260px;overflow:auto">点击「进入实验室场景」观察 14 条三层代表生物的解剖微动、Couzin 编队、惊吓波延迟传导、鲨鱼 Fountain 分流、双鱼绕游、水母试探与底栖避让；点击「跑 60s 自动采样」输出客观指标。</pre>
     </div>
 
     <!-- Tab 2: Holographic 3D Christmas Tree & Fireworks -->
