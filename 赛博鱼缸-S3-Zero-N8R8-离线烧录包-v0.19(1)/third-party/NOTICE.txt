@@ -1,0 +1,13 @@
+﻿Third-party components and source references
+esptool 5.3.1, unmodified Windows executable from the installed Arduino-ESP32 toolchain.
+Matching upstream source archive and GPL license are included.
+https://github.com/espressif/esptool/tree/v5.3.1
+
+Firmware dependencies:
+https://github.com/espressif/arduino-esp32
+https://github.com/espressif/esp-idf
+https://github.com/adafruit/Adafruit-GFX-Library
+https://github.com/adafruit/Adafruit-ST7735-Library
+https://github.com/adafruit/Adafruit_BusIO
+
+The earth-moon texture attribution is in earth-moon-attribution.md.

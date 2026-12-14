@@ -1,0 +1,49 @@
+﻿{
+  "version": "0.19-s3",
+  "board": "微雪 ESP32-S3-Zero N8R8",
+  "esptool": "5.3.1",
+  "chip": "esp32s3",
+  "flash_mib": 8,
+  "usb_hint": "用 USB 数据线连接 Zero 板的 USB-C 口，并关闭串口监视器等占用串口的软件。",
+  "hotspot_prefix": "CyberFishS3",
+  "segments": [
+    {
+      "path": "firmware/bootloader.bin",
+      "offset": "0x0"
+    },
+    {
+      "path": "firmware/partitions.bin",
+      "offset": "0x8000"
+    },
+    {
+      "path": "firmware/boot_app0.bin",
+      "offset": "0xe000"
+    },
+    {
+      "path": "firmware/app.bin",
+      "offset": "0x10000"
+    }
+  ],
+  "files": [
+    {
+      "path": "firmware/bootloader.bin",
+      "sha256": "1e854abeb0d88ba8a5a26a13444a4b9bb3d2bdec478cd3401aec878bef4c19bc"
+    },
+    {
+      "path": "firmware/partitions.bin",
+      "sha256": "3f5432d24f13a5c5e44346f4c90ed81ece912e683108ab1d90307e224f52c30e"
+    },
+    {
+      "path": "firmware/boot_app0.bin",
+      "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+    },
+    {
+      "path": "firmware/app.bin",
+      "sha256": "d5a9a466158d148cd16999fcd29c0a339a0cbb04deb4007da7b18f4db63cd4c4"
+    },
+    {
+      "path": "tools/esptool.exe",
+      "sha256": "a939e28fe2fbb53e65e46f0246a4d71b9fd6c052ef0e046182df4a4fe8bec946"
+    }
+  ]
+}

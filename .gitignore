@@ -1,0 +1,13 @@
+# macOS & editor
+.DS_Store
+*.swp
+
+# Arduino / ESP32 build artifacts & flash logs
+**/build/
+**/releases/
+**/logs/
+**/outputs/
+*.elf
+*.map
+*.bin
+*.exe

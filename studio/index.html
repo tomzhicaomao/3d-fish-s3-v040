@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CyberFish Studio · 赛博全息水族馆高保真预览工坊</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b11;
+      --panel: #0e151f;
+      --card: #131d2b;
+      --line: #223246;
+      --text: #e9f2f7;
+      --muted: #8ea2b5;
+      --accent: #52f2d6;
+      --cyan: #3ee8ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #101f2f 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(9, 14, 22, 0.85);
+      backdrop-filter: blur(12px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: baseline; gap: 12px; }
+    .brand h1 { font-size: 18px; margin: 0; letter-spacing: .04em; font-weight: 600; }
+    .brand span { font-size: 12px; color: var(--accent); border: 1px solid rgba(82,242,214,.35); padding: 2px 8px; border-radius: 20px; }
+    .topMeta { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--muted); }
+    .topMeta b { color: var(--accent); font-weight: 600; }
+    .layout {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 18px 48px;
+      display: grid;
+      grid-template-columns: 420px 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+    @media (max-width: 1080px) {
+      .layout { grid-template-columns: 350px 1fr; gap: 16px; padding: 16px 14px 40px; }
+    }
+    @media (max-width: 820px) {
+      header { flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 14px; }
+      .layout { grid-template-columns: 1fr; padding: 12px 12px 48px; gap: 16px; }
+      .stageCard { position: static !important; padding: 14px; }
+      .workPanel { padding: 14px; }
+      button, select, input { min-height: 44px; font-size: 14px; }
+      .tabs button { padding: 10px 4px; font-size: 12px; }
+    }
+    .stageCard {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+      position: sticky;
+      top: 72px;
+    }
+    .modeSwitch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      width: 100%;
+      background: #090e15;
+      padding: 5px;
+      border-radius: 13px;
+      border: 1px solid var(--line);
+    }
+    .modeSwitch button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 9px 10px;
+      border-radius: 9px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: .18s;
+    }
+    .modeSwitch button.active {
+      background: #1b2f3d;
+      color: #e6fff9;
+      font-weight: 600;
+    }
+    .viewportWrap {
+      position: relative;
+      width: min(100%, 360px);
+      aspect-ratio: 1 / 1;
+      height: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 18px;
+      background: #000;
+      border: 2px solid #223548;
+      box-shadow: 0 20px 55px rgba(0, 0, 0, .7), inset 0 0 24px rgba(62, 232, 255, .07);
+      overflow: hidden;
+      transition: .3s;
+    }
+    .viewportWrap.prism {
+      background: linear-gradient(155deg, rgba(160, 225, 255, .08) 0%, rgba(10, 18, 28, .92) 48%, rgba(62, 232, 255, .09) 100%);
+      border: 2px solid rgba(130, 220, 255, .36);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, .75), inset 0 0 40px rgba(82, 242, 214, .12);
+    }
+    .viewportWrap.prism::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: linear-gradient(135deg, rgba(255,255,255,.11) 0%, transparent 45%, rgba(62,232,255,.06) 50%, transparent 55%, rgba(255,255,255,.05) 100%);
+    }
+    #stageCanvas {
+      width: 94%;
+      height: 94%;
+      border-radius: 10px;
+      cursor: crosshair;
+      display: block;
+    }
+    .viewportWrap.prism #stageCanvas {
+      mix-blend-mode: screen;
+      transform: perspective(600px) rotateX(6deg);
+    }
+    .stageHint {
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+      margin: 0;
+    }
+    .quickRow {
+      display: flex;
+      gap: 8px;
+      width: 100%;
+      flex-wrap: wrap;
+    }
+    button, select, input {
+      font: inherit;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--text);
+      padding: 8px 12px;
+      font-size: 13px;
+    }
+    button { cursor: pointer; transition: .15s; }
+    button:hover { border-color: #3a5673; }
+    button.primary {
+      background: linear-gradient(135deg, #4df0d4, #38c7ff);
+      color: #06181c;
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .quickRow button { flex: 1; }
+    .sliderRow {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .sliderRow input[type=range] { flex: 1; padding: 0; accent-color: var(--accent); }
+
+    .workPanel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 20px;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      background: #090e15;
+      padding: 5px;
+      border-radius: 13px;
+      border: 1px solid var(--line);
+      margin-bottom: 18px;
+    }
+    .tabs button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 9px 6px;
+      font-size: 13px;
+    }
+    .tabs button.active {
+      background: #1a2d3c;
+      color: #e6fff9;
+      font-weight: 600;
+    }
+    .pane { display: none; }
+    .pane.active { display: block; }
+    h3 { font-size: 14px; margin: 16px 0 10px; color: #c7d9e8; font-weight: 600; }
+    h3:first-child { margin-top: 0; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      padding: 6px 12px;
+      border-radius: 20px;
+      font-size: 12px;
+      background: #121c28;
+      border: 1px solid var(--line);
+    }
+    .chip.on {
+      background: rgba(82, 242, 214, .16);
+      border-color: var(--accent);
+      color: #e4fff9;
+    }
+    .speciesGrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+      gap: 10px;
+    }
+    .spCard {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      padding: 7px;
+      border-radius: 12px;
+      background: #0d1520;
+      border: 1px solid var(--line);
+      text-align: left;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .spCard.on {
+      border-color: var(--accent);
+      background: rgba(62, 232, 255, .13);
+      box-shadow: 0 0 14px rgba(82, 242, 214, .18);
+    }
+    .spThumb {
+      width: 100%;
+      height: 64px;
+      border-radius: 8px;
+      background: #03060a;
+      display: block;
+    }
+    .spMeta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 0 2px;
+    }
+    .spName { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .spTag { font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .spCard.custom .spTag { color: var(--accent); }
+    .spDel {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      border-radius: 50%;
+      font-size: 11px;
+      line-height: 18px;
+      text-align: center;
+      background: rgba(15, 22, 32, .85);
+      border: 1px solid rgba(255, 110, 110, .4);
+      color: #ff9c9c;
+    }
+
+    /* Vector Workshop: Large Touch-Friendly Canvas for Mobile & Tablet */
+    .drawLayout {
+      display: grid;
+      grid-template-columns: 368px 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 1120px) { .drawLayout { grid-template-columns: 1fr; } }
+    .canvasBox {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+    }
+    #vectorCanvas {
+      width: min(100%, 368px);
+      aspect-ratio: 1 / 1;
+      height: auto;
+      border-radius: 14px;
+      border: 1.5px solid #355068;
+      background: #05080d;
+      touch-action: none;
+      cursor: crosshair;
+      display: block;
+    }
+    .canvasBox.fullscreen {
+      position: fixed;
+      inset: 0;
+      z-index: 99;
+      background: rgba(5, 8, 13, 0.97);
+      padding: 16px;
+      justify-content: center;
+    }
+    .canvasBox.fullscreen #vectorCanvas {
+      width: min(94vw, 72vh);
+      max-width: 560px;
+    }
+    .palette { display: flex; flex-wrap: wrap; gap: 9px; margin: 4px 0; justify-content: center; }
+    .swatch {
+      width: 32px;
+      height: 32px;
+      min-height: 32px;
+      border-radius: 50%;
+      padding: 0;
+      border: 2px solid transparent;
+    }
+    .swatch.active { border-color: #fff; transform: scale(1.12); }
+    .savedGrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .savedCard {
+      padding: 10px;
+      border-radius: 11px;
+      background: #111a26;
+      border: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .formRow {
+      display: grid;
+      grid-template-columns: 140px 1fr;
+      gap: 10px;
+      align-items: center;
+      margin: 10px 0;
+      font-size: 13px;
+    }
+    .toast {
+      margin-top: 12px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(62, 232, 255, .09);
+      border: 1px solid rgba(62, 232, 255, .25);
+      font-size: 12px;
+      color: #c5f4ff;
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>CyberFish Studio</h1>
+    <span>荧光美学 · 60fps 高保真预览工坊</span>
+  </div>
+  <div class="topMeta">
+    <span>画布 <b>240×240</b></span>
+    <span>帧率 <b id="fpsLabel">60.0 FPS</b></span>
+    <span>ESP32 <b id="espBadge">未连接</b></span>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- Left: Real-time 60fps Simulator Stage -->
+  <section class="stageCard">
+    <div class="modeSwitch">
+      <button id="sceneReefBtn" class="active">荧光生态鱼缸</button>
+      <button id="sceneTreeBtn">全息 3D 圣诞树烟花</button>
+    </div>
+
+    <div class="viewportWrap" id="viewportWrap">
+      <canvas id="stageCanvas" width="240" height="240"></canvas>
+    </div>
+
+    <p class="stageHint" id="stageHint">点击画面任意位置可直接投喂 · 1:1 复刻荧光鱼缸骨骼摆尾与 3D 透视转身</p>
+
+    <div class="quickRow" id="reefQuickActions">
+      <button id="viewFlatBtn" class="active">裸屏视图</button>
+      <button id="viewPrismBtn">45° 全息棱镜</button>
+      <button id="feedFloatBtn" class="primary">浮水鱼粮</button>
+      <button id="feedSinkBtn">沉底蟹粮</button>
+      <button id="tapGlassBtn">轻敲玻璃</button>
+      <button id="bubbleBtn">气泡流</button>
+    </div>
+
+    <div class="quickRow" id="treeQuickActions" style="display:none">
+      <button id="viewFlatBtn2" class="active">裸屏视图</button>
+      <button id="viewPrismBtn2">45° 全息棱镜</button>
+      <button id="launchFwBtn" class="primary">放礼花烟花</button>
+    </div>
+
+    <div class="sliderRow">
+      <span>霓虹光晕强度</span>
+      <input id="glowSlider" type="range" min="0.5" max="1.6" step="0.05" value="1.05">
+      <span id="glowVal">1.05×</span>
+    </div>
+    <div class="sliderRow">
+      <span>生物活力游速</span>
+      <input id="speedSlider" type="range" min="0.7" max="1.8" step="0.05" value="1.18">
+      <span id="speedVal">1.18×</span>
+    </div>
+    <div class="sliderRow">
+      <span>背光亮度(GP1)</span>
+      <input id="brightSlider" type="range" min="0.15" max="1.0" step="0.05" value="1.0">
+      <span id="brightVal">100%</span>
+    </div>
+    <div class="sliderRow">
+      <span>环境效果</span>
+      <label><input type="checkbox" id="chkClock" checked> 正向时钟</label>
+      <label><input type="checkbox" id="chkRain"> 细雨涟漪</label>
+      <label><input type="checkbox" id="chkHoloStd"> 全息盒标准</label>
+    </div>
+    <div class="sliderRow">
+      <span>自动轮播</span>
+      <select id="autoRotateMode" style="flex:1;padding:5px 8px;font-size:12px">
+        <option value="off">关闭（保持当前场景）</option>
+        <option value="demo">每 25 秒自动轮播（鱼缸 ↔ 圣诞树）</option>
+        <option value="schedule">智能昼夜（白天鱼缸 · 20:00 后圣诞树）</option>
+      </select>
+    </div>
+  </section>
+
+  <!-- Right: Design, Vector Drawing & ESP32 Link Workbench -->
+  <section class="workPanel">
+    <nav class="tabs">
+      <button class="active" data-tab="eco">25种荧光图鉴</button>
+      <button data-tab="tree">圣诞树烟花</button>
+      <button data-tab="draw">荧光矢量手绘</button>
+      <button data-tab="esp">ESP32 & OTA</button>
+    </nav>
+
+    <!-- Tab 1: Curated Presets + Decor + 24 Neon Species -->
+    <div class="pane active" id="pane-eco">
+      <h3>海底造景 / 水草珊瑚切换（独立切换 · 不改变当前鱼群）</h3>
+      <div class="chips" id="decorChips"></div>
+
+      <h3>一键审美预设（克制留白 · 黄金配比）</h3>
+      <div class="chips" id="presetChips"></div>
+
+      <h3>自由搭配生物（同屏已选 <b id="activeCount">5</b> / 8，保持通透不杂乱）</h3>
+      <div class="speciesGrid" id="speciesGrid"></div>
+    </div>
+
+    <!-- Tab 2: Holographic 3D Christmas Tree & Fireworks -->
+    <div class="pane" id="pane-tree">
+      <h3>全息圣诞树配色主题</h3>
+      <div class="chips" id="treeThemeChips">
+        <button class="chip on" data-th="0">冰雪极光青白（视频同款升级）</button>
+        <button class="chip" data-th="1">鎏金暖光圣诞</button>
+        <button class="chip" data-th="2">赛博星云粉紫</button>
+      </div>
+      <h3>互动礼花秀</h3>
+      <p style="font-size:13px;color:var(--muted);line-height:1.7">
+        已采用 <b>6 层立体松枝轮廓 + 双螺旋星尘丝带 + 42 颗景深呼吸彩灯 + 立体五角星顶冠 + 底部旋转光环</b>，彻底解决原树不完整的问题。<br>
+        直接在左侧画面任意空白处<b>点击</b>，即可在该位置定点发射菊花/垂柳/双环物理拖尾烟花！
+      </p>
+      <div class="quickRow">
+        <button id="salvoBtn" class="primary">连发 3 枚庆典烟花</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: High-Precision Neon Vector Fish Workshop -->
+    <div class="pane" id="pane-draw">
+      <h3>高精度荧光矢量手绘（大画布 · 适配手机/平板手指绘图）</h3>
+      <div class="drawLayout">
+        <div class="canvasBox" id="canvasBox">
+          <canvas id="vectorCanvas" width="360" height="360"></canvas>
+          <div class="palette" id="drawPalette"></div>
+          <div class="quickRow" style="max-width:368px">
+            <button id="fullscreenDrawBtn">全屏大画布</button>
+            <button id="undoBtn">撤销一笔</button>
+            <button id="clearVecBtn">清空</button>
+          </div>
+        </div>
+        <div>
+          <div class="formRow">
+            <span>临摹线稿底图</span>
+            <select id="traceTpl">
+              <option value="tropical">优雅热带鱼轮廓</option>
+              <option value="betta">飘逸斗鱼轮廓</option>
+              <option value="manta">幽蓝蝠鲼轮廓</option>
+              <option value="none">纯空白画布</option>
+            </select>
+          </div>
+          <div class="formRow">
+            <span>霓虹线宽</span>
+            <input id="brushWidth" type="range" min="1.2" max="5.0" step="0.2" value="2.4">
+          </div>
+          <div class="formRow">
+            <span>半透明光晕填充</span>
+            <label><input type="checkbox" id="fillMode"> 闭合区域自动柔和发光填充</label>
+          </div>
+          <div class="formRow">
+            <span>鱼儿名称</span>
+            <input id="vecFishName" placeholder="例如：星光蝶鱼" maxlength="16">
+          </div>
+          <div class="quickRow" style="margin-top:12px">
+            <button id="saveDeployBtn" class="primary">保存并立刻入缸</button>
+          </div>
+          <p style="font-size:12px;color:var(--muted);margin-top:10px;line-height:1.6">
+            画完点「保存并立刻入缸」，你画的每一根荧光线条都会套用原版荧光鱼缸同款的 <b>流体行波摆尾 + 三次贝塞尔巡游 + 3D 转身动画</b>！
+          </p>
+        </div>
+      </div>
+      <h3>已保存的荧光矢量鱼</h3>
+      <div class="savedGrid" id="savedVecGrid"></div>
+    </div>
+
+    <!-- Tab 4: Live ESP32 Device Link -->
+    <div class="pane" id="pane-esp">
+      <h3>连接局域网内的实体 ESP32-S3 鱼缸</h3>
+      <div class="formRow">
+        <span>设备地址</span>
+        <input id="espHost" value="http://cyberfish.local" placeholder="例如 http://192.168.1.88 或 http://192.168.4.1">
+      </div>
+      <div class="quickRow">
+        <button id="espConnectBtn" class="primary">测试连接并同步状态</button>
+        <button id="espInfoBtn">实体屏显示 IP</button>
+      </div>
+      <h3>快速遥控实体设备</h3>
+      <div class="quickRow">
+        <button id="espSyncSceneBtn">同步当前场景到实体屏</button>
+        <button id="espFeedBtn">遥控实体投喂</button>
+        <button id="espFwBtn">遥控实体放烟花</button>
+      </div>
+      <h3>网页无线 OTA 升级（免插 USB 线）</h3>
+      <div class="formRow">
+        <span>选择固件 (.bin)</span>
+        <input id="otaFile" type="file" accept=".bin">
+      </div>
+      <div class="quickRow">
+        <button id="otaUploadBtn" class="primary">无线推送升级到实体 ESP32</button>
+      </div>
+      <div class="toast" id="espLog">提示：当你在工作室网页里把所有生物、肉食追逐、轻敲玻璃和圣诞树审美调到 100% 满意后，我会把完全一致的这套引擎 + CORS + GP1 PWM 背光调光 + 网页无线 OTA 一次性同步进 ESP32 固件。</div>
+    </div>
+  </section>
+</div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>
