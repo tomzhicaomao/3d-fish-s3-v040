@@ -88,6 +88,36 @@ bool otaHasError = false;
 String otaErrorMsg;
 bool otaRebootPending = false;
 uint32_t otaRebootAt = 0;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+uint16_t *spiTxBuf = nullptr;
+SemaphoreHandle_t semTxReady = nullptr;
+SemaphoreHandle_t semTxDone = nullptr;
+volatile uint32_t lastAsyncSpiUs = 0;
+
+void spiFlushTask(void *) {
+  for (;;) {
+    if (xSemaphoreTake(semTxReady, portMAX_DELAY) == pdTRUE) {
+      const uint32_t t0 = micros();
+      display.startWrite();
+      display.setAddrWindow(viewOffset(), viewOffset(), screenSize, screenSize);
+      display.writePixels(spiTxBuf, static_cast<uint32_t>(screenSize) * screenSize, true, false);
+      display.endWrite();
+      lastAsyncSpiUs = micros() - t0;
+      xSemaphoreGive(semTxDone);
+    }
+  }
+}
+
+void lockDisplayBus() {
+  if (semTxDone) xSemaphoreTake(semTxDone, portMAX_DELAY);
+}
+void unlockDisplayBus() {
+  if (semTxDone) xSemaphoreGive(semTxDone);
+}
+#else
+void lockDisplayBus() {}
+void unlockDisplayBus() {}
+#endif
 char apName[28] = {};
 String apPassword;
 uint32_t infoUntil = 0;
@@ -148,6 +178,7 @@ String jsonText(const char *value) {
 }
 
 void showInfo() {
+  lockDisplayBus();
   // Credentials are shown directly on the LCD, not in a mirrored framebuffer.
   display.fillScreen(ST77XX_BLACK);
   display.setTextWrap(false);
@@ -172,9 +203,11 @@ void showInfo() {
     display.setCursor(16, 114); display.print(wifiReady ? netServices.apPass.c_str() : "--");
     display.setCursor(16, 180); display.print(wifiReady ? netServices.currentIp() : String("--"));
   }
+  unlockDisplayBus();
 }
 
 void showTest() {
+  lockDisplayBus();
   display.fillScreen(ST77XX_BLACK);
   display.fillRect(0, 0, 80, 75, ST77XX_RED);
   display.fillRect(80, 0, 80, 75, ST77XX_GREEN);
@@ -190,6 +223,7 @@ void showTest() {
   display.setCursor(23, 151); display.print(WIRING_LABEL);
   display.setCursor(23, 176); display.printf("Cyan box = %dx%d viewport", screenSize, screenSize);
   display.setCursor(23, 198); display.print("Serial t: repeat / r: rotate");
+  unlockDisplayBus();
 }
 
 void startTest(uint32_t duration) {
@@ -254,7 +288,7 @@ void configureRoutes() {
       "\"sta_connected\":%s,\"sta_ssid\":%s,\"ip\":%s,\"mdns\":\"cyberfish.local\","
       "\"show_clock\":%s,\"day_night\":%s,\"weather_enabled\":%s,\"is_raining\":%s,\"temp_c\":%.1f,\"weather_code\":%d,"
       "\"sleep_enabled\":%s,\"sleep_start\":%u,\"sleep_end\":%u,\"tree_theme\":%u,\"city_name\":%s,"
-      "\"brightness\":%u,\"ota_ready\":true,"
+      "\"brightness\":%u,\"decor_id\":%s,\"glow\":%.2f,\"speed\":%.2f,\"ota_ready\":true,"
       "\"firmware_version\":\"%s\",\"sim_ms\":%.2f,\"draw_ms\":%.2f,\"spi_ms\":%.2f,"
       "\"background_ms\":%.2f,\"animals_ms\":%.2f,\"dropped_ms\":%lu,"
       "\"board_name\":\"%s\",\"cpu_mhz\":%lu,\"flash_bytes\":%lu,\"psram_bytes\":%lu}",
@@ -270,7 +304,8 @@ void configureRoutes() {
       netServices.temperatureC, netServices.weatherCode,
       netServices.sleepEnabled ? "true" : "false", netServices.sleepStartHour, netServices.sleepEndHour,
       holidayTreeScene.theme, cityJson.c_str(),
-      backlightPct,
+      backlightPct, jsonText(ecoReefScene.activeDecorId()).c_str(),
+      ecoReefScene.glowScale, ecoReefScene.speedScale,
       FIRMWARE_VERSION,timing.simMs,timing.drawMs,timing.spiMs,
       timing.backgroundMs,timing.animalsMs,static_cast<unsigned long>(timing.droppedMs),
       BOARD_NAME,static_cast<unsigned long>(getCpuFrequencyMhz()),
@@ -340,6 +375,24 @@ void configureRoutes() {
   server.on("/api/eco/fountain", HTTP_POST, []() {
     ecoReefScene.triggerFountain();
     sendOk();
+  });
+  server.on("/api/eco/decor", HTTP_POST, []() {
+    const String decor = server.arg("decor_id");
+    if (decor.isEmpty()) { sendError(400, "缺少造景主题 decor_id。"); return; }
+    ecoReefScene.setDecor(decor, preferencesReady ? &settings : nullptr);
+    frameRefresh.invalidate();
+    sendCorsHeaders();
+    server.send(200, "application/json", String("{\"ok\":true,\"decor_id\":") + jsonText(ecoReefScene.activeDecorId()) + "}");
+  });
+  server.on("/api/eco/tune", HTTP_POST, []() {
+    const float g = server.hasArg("glow") ? server.arg("glow").toFloat() : -1.0f;
+    const float s = server.hasArg("speed") ? server.arg("speed").toFloat() : -1.0f;
+    ecoReefScene.setTune(g, s, preferencesReady ? &settings : nullptr);
+    frameRefresh.invalidate();
+    char out[96];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"glow\":%.2f,\"speed\":%.2f}", ecoReefScene.glowScale, ecoReefScene.speedScale);
+    sendCorsHeaders();
+    server.send(200, "application/json", out);
   });
   server.on("/api/eco/catalog", HTTP_GET, []() {
     String res = "{\"ok\":true,\"active_list\":";
@@ -631,9 +684,17 @@ void renderAquarium() {
   if (activeScene->style == SceneStyle::EcoReef) {
     int h = 0, m = 0, s = 0;
     const bool clkOk = netServices.localClock(h, m, s);
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    ecoReefScene.renderNative(frame.getBuffer(), screenSize, netServices.dayPhase(), netServices.showClock, h, m, clkOk);
+#else
     ecoReefScene.render(frame, netServices.dayPhase(), netServices.showClock, h, m, clkOk);
+#endif
   } else if (activeScene->style == SceneStyle::HolidayTree) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    holidayTreeScene.renderNative(ecoReefScene.bioCanvas, frame.getBuffer(), screenSize, ecoReefScene.glowScale);
+#else
     holidayTreeScene.render(frame);
+#endif
   } else if (activeScene->style == SceneStyle::Symbols) {
     renderSymbolScene(frame, aquarium);
   } else if (activeScene->style == SceneStyle::CompleteReef) {
@@ -667,9 +728,9 @@ void renderAquarium() {
   } else if(screenSize!=VIEW_SIZE)fullScreenFrame::expand(pixels);
 #elif defined(CONFIG_IDF_TARGET_ESP32S3)
 #if defined(AQUARIUM_S3_DUAL_OTA)
-  fullScreenFrame::expand(pixels);
+  if(activeScene->style!=SceneStyle::EcoReef&&activeScene->style!=SceneStyle::HolidayTree)fullScreenFrame::expand(pixels);
 #else
-  if(activeScene->style!=SceneStyle::JellyfishChase)fullScreenFrame::expand(pixels);
+  if(activeScene->style!=SceneStyle::JellyfishChase&&activeScene->style!=SceneStyle::EcoReef&&activeScene->style!=SceneStyle::HolidayTree)fullScreenFrame::expand(pixels);
 #endif
 #endif
   if (mirrored) {
@@ -678,9 +739,29 @@ void renderAquarium() {
         std::swap(pixels[y*screenSize+x], pixels[y*screenSize+screenSize-1-x]);
   }
   const uint32_t transferStarted=micros();
-  display.drawRGBBitmap(viewOffset(), viewOffset(), pixels, screenSize, screenSize);
+  uint32_t spiUs = 0;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  if (spiTxBuf && semTxReady && semTxDone) {
+    xSemaphoreTake(semTxDone, portMAX_DELAY);
+    std::memcpy(spiTxBuf, pixels, static_cast<size_t>(screenSize) * screenSize * sizeof(uint16_t));
+    xSemaphoreGive(semTxReady);
+    spiUs = lastAsyncSpiUs ? lastAsyncSpiUs : (micros() - transferStarted);
+  } else {
+    display.startWrite();
+    display.setAddrWindow(viewOffset(), viewOffset(), screenSize, screenSize);
+    display.writePixels(pixels, static_cast<uint32_t>(screenSize) * screenSize, true, false);
+    display.endWrite();
+    spiUs = micros() - transferStarted;
+  }
+#else
+  display.startWrite();
+  display.setAddrWindow(viewOffset(), viewOffset(), screenSize, screenSize);
+  display.writePixels(pixels, static_cast<uint32_t>(screenSize) * screenSize, true, false);
+  display.endWrite();
+  spiUs = micros() - transferStarted;
+#endif
   const bool complete=activeScene->style==SceneStyle::CompleteReef;
-  timing.record(lastSimUs,transferStarted-drawStarted,micros()-transferStarted,
+  timing.record(lastSimUs,transferStarted-drawStarted,spiUs,
                 complete?completeReef.backgroundUs:0,complete?completeReef.animalsUs:0);
 }
 
@@ -740,6 +821,17 @@ void setup() {
     Serial.printf("FATAL: %d-byte framebuffer allocation failed.\n",2*screenSize*screenSize);
     return;
   }
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  if (psramFound()) {
+    spiTxBuf = static_cast<uint16_t *>(heap_caps_malloc(static_cast<size_t>(screenSize) * screenSize * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (spiTxBuf) {
+      semTxReady = xSemaphoreCreateBinary();
+      semTxDone = xSemaphoreCreateBinary();
+      xSemaphoreGive(semTxDone);
+      xTaskCreatePinnedToCore(spiFlushTask, "spiFlush", 3072, nullptr, 2, nullptr, 0);
+    }
+  }
+#endif
   aquarium.reset(esp_random());
   completeReef.reset(esp_random());
   customFishStore.begin();
@@ -779,9 +871,11 @@ void loop() {
     netServices.displaySleeping = wantSleep;
     applyBacklight(wantSleep);
     // Keep software display blanking fallback for hardware where BL is still wired to 3V3
+    lockDisplayBus();
     display.enableDisplay(!wantSleep);
     if (wantSleep) display.fillScreen(ST77XX_BLACK);
-    else frameRefresh.invalidate();
+    unlockDisplayBus();
+    if (!wantSleep) frameRefresh.invalidate();
   }
   if (netServices.displaySleeping) { delay(40); return; }
   const uint32_t now = millis();
@@ -793,7 +887,7 @@ void loop() {
   lastFrameAt = now;
   const uint32_t simStarted=micros();
   if (activeScene->style == SceneStyle::EcoReef) ecoReefScene.update(dt, netServices.weatherEnabled && netServices.isRaining);
-  else if (activeScene->style == SceneStyle::HolidayTree) holidayTreeScene.update(dt);
+  else if (activeScene->style == SceneStyle::HolidayTree) holidayTreeScene.update(dt * ecoReefScene.speedScale);
   else if (activeScene->style == SceneStyle::CompleteReef) completeReef.update(dt);
   else if (activeScene->style == SceneStyle::Symbols) aquarium.update(dt);
 #if defined(AQUARIUM_EXTENDED_SCENES)

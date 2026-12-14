@@ -214,6 +214,9 @@ function renderDecorChips() {
       activeDecor = d.id;
       setActiveScene('reef');
       renderDecorChips();
+      if ($('espBadge').textContent.startsWith('在线')) {
+        espCall('/api/eco/decor', 'POST', { decor_id: activeDecor }).catch(() => {});
+      }
     };
     box.append(b);
   });
@@ -232,8 +235,9 @@ function renderPresets() {
     b.textContent = p.name;
     b.onclick = () => {
       activeIds = [...p.items];
-      setActiveScene('reef');
+      setActiveScene('reef', true);
       rebuildSwimmers();
+      syncRosterToEspLive();
     };
     box.append(b);
   });
@@ -288,14 +292,15 @@ function renderSpeciesGrid() {
         if (activeIds.length >= 15) return;
         activeIds.push(sp.id);
       }
-      setActiveScene('reef');
+      setActiveScene('reef', true);
       rebuildSwimmers();
+      syncRosterToEspLive();
     };
     grid.append(card);
   });
 }
 
-function setActiveScene(mode) {
+function setActiveScene(mode, pushEsp = false) {
   activeScene = mode === 'tree' ? 'tree' : 'reef';
   $('sceneReefBtn').classList.toggle('active', activeScene === 'reef');
   $('sceneTreeBtn').classList.toggle('active', activeScene === 'tree');
@@ -304,6 +309,9 @@ function setActiveScene(mode) {
   $('stageHint').textContent = activeScene === 'reef'
     ? '全 25 种图鉴已升级解剖微动 + 连续状态生态引擎 · 单击投喂，双击轻敲玻璃触发惊吓波与 C-start'
     : '点击画面任意位置即可定点发射菊花 / 垂柳 / 双环物理拖尾烟花！';
+  if (pushEsp && isEspOnline()) {
+    espCall('/api/scene', 'POST', { scene_id: activeScene === 'reef' ? 'eco_reef' : 'holiday_tree' }).catch(() => {});
+  }
 }
 
 function setPrismView(mode) {
@@ -316,8 +324,8 @@ function setPrismView(mode) {
   bioLab.setConfig({ prismQuad: resolved === 'quad' });
 }
 
-$('sceneReefBtn').onclick = () => setActiveScene('reef');
-$('sceneTreeBtn').onclick = () => setActiveScene('tree');
+$('sceneReefBtn').onclick = () => setActiveScene('reef', true);
+$('sceneTreeBtn').onclick = () => setActiveScene('tree', true);
 $('viewFlatBtn').onclick = $('viewFlatBtn2').onclick = () => setPrismView('flat');
 $('viewPrismBtn').onclick = $('viewPrismBtn2').onclick = () => setPrismView('prism');
 $('viewQuadBtn').onclick = () => {
@@ -370,18 +378,27 @@ window.__setStudioView = setPrismView;
 
 $('feedFloatBtn').onclick = () => {
   for (let i = 0; i < 4; i++) foods.push({ x: 40 + Math.random() * 160, y: 20 + Math.random() * 14, sinking: false, active: true, age: 0 });
+  if (isEspOnline()) espCall('/api/feed', 'POST', { type: 'floating' }).catch(() => {});
 };
 $('feedSinkBtn').onclick = () => {
   for (let i = 0; i < 4; i++) foods.push({ x: 40 + Math.random() * 160, y: 26 + Math.random() * 14, sinking: true, active: true, age: 0 });
+  if (isEspOnline()) espCall('/api/feed', 'POST', { type: 'sinking' }).catch(() => {});
 };
 $('tapGlassBtn').onclick = () => triggerGlassTapAt(120 + (Math.random() - 0.5) * 60, 110 + (Math.random() - 0.5) * 40);
-$('bubbleBtn').onclick = () => { fountainUntil = world.time + 4.5; };
-$('launchFwBtn').onclick = () => holidayScene.launchFirework();
+$('bubbleBtn').onclick = () => {
+  fountainUntil = world.time + 4.5;
+  if (isEspOnline()) espCall('/api/eco/fountain', 'POST').catch(() => {});
+};
+$('launchFwBtn').onclick = () => {
+  holidayScene.launchFirework();
+  if (isEspOnline()) espCall('/api/holiday/firework', 'POST').catch(() => {});
+};
 $('salvoBtn').onclick = () => {
-  setActiveScene('tree');
+  setActiveScene('tree', true);
   holidayScene.launchFirework(52, 56);
   setTimeout(() => holidayScene.launchFirework(188, 52), 220);
   setTimeout(() => holidayScene.launchFirework(120, 34), 450);
+  if (isEspOnline()) espCall('/api/holiday/firework', 'POST').catch(() => {});
 };
 
 let lastCanvasClick = 0;
@@ -403,8 +420,16 @@ $('stageCanvas').addEventListener('pointerdown', (e) => {
   }
 });
 
-$('glowSlider').oninput = (e) => { glowBoost = parseFloat(e.target.value); $('glowVal').textContent = `${glowBoost.toFixed(2)}×`; };
-$('speedSlider').oninput = (e) => { speedBoost = parseFloat(e.target.value); $('speedVal').textContent = `${speedBoost.toFixed(2)}×`; };
+let tuneSyncTimer = null;
+function pushEspTune() {
+  if (!$('espBadge').textContent.startsWith('在线')) return;
+  clearTimeout(tuneSyncTimer);
+  tuneSyncTimer = setTimeout(() => {
+    espCall('/api/eco/tune', 'POST', { glow: glowBoost.toFixed(2), speed: speedBoost.toFixed(2) }).catch(() => {});
+  }, 140);
+}
+$('glowSlider').oninput = (e) => { glowBoost = parseFloat(e.target.value); $('glowVal').textContent = `${glowBoost.toFixed(2)}×`; pushEspTune(); };
+$('speedSlider').oninput = (e) => { speedBoost = parseFloat(e.target.value); $('speedVal').textContent = `${speedBoost.toFixed(2)}×`; pushEspTune(); };
 let brightSyncTimer = null;
 $('brightSlider').oninput = (e) => {
   brightness = parseFloat(e.target.value);
@@ -434,8 +459,10 @@ document.querySelectorAll('#treeThemeChips button').forEach((btn) => {
   btn.onclick = () => {
     document.querySelectorAll('#treeThemeChips button').forEach((x) => x.classList.remove('on'));
     btn.classList.add('on');
-    holidayScene.setTheme(parseInt(btn.dataset.th, 10));
-    setActiveScene('tree');
+    const th = parseInt(btn.dataset.th, 10);
+    holidayScene.setTheme(th);
+    setActiveScene('tree', true);
+    if (isEspOnline()) espCall('/api/holiday/theme', 'POST', { theme: String(th) }).catch(() => {});
   };
 });
 
@@ -539,7 +566,36 @@ $('saveDeployBtn').onclick = () => {
   rebuildSwimmers();
 };
 
-// Live ESP32 Device Link
+// Live ESP32 Device Link (Real-time bidirectional sync)
+const isEspOnline = () => $('espBadge').textContent.startsWith('在线');
+let rosterSyncTimer = null;
+function syncRosterToEspLive() {
+  if (!isEspOnline()) return;
+  clearTimeout(rosterSyncTimer);
+  rosterSyncTimer = setTimeout(async () => {
+    try {
+      const tokens = [];
+      for (const id of activeIds) {
+        if (tokens.length >= 8) break;
+        if (id.startsWith('vec_')) {
+          const v = savedVectors.find((x) => x.id === id);
+          if (!v) continue;
+          const pk = packVfishBinary(v);
+          await espCall('/api/fish/custom', 'POST', {
+            format: 'vfish', id: v.id, name: v.name, layer: String(v.layer || 0), vfish: pk.hex,
+          });
+          tokens.push('custom:' + v.id);
+        } else {
+          tokens.push(id);
+        }
+      }
+      if (tokens.length) {
+        await espCall('/api/eco/roster', 'POST', { list: tokens.join(',') });
+      }
+    } catch {}
+  }, 180);
+}
+
 async function espCall(path, method = 'GET', body = null) {
   const base = $('espHost').value.trim().replace(/\/+$/, '');
   const opt = { method, cache: 'no-store' };
@@ -549,9 +605,48 @@ async function espCall(path, method = 'GET', body = null) {
 }
 $('espConnectBtn').onclick = async () => {
   try {
-    const d = await espCall('/api/status');
+    const [d, cat] = await Promise.all([
+      espCall('/api/status'),
+      espCall('/api/eco/catalog').catch(() => null),
+    ]);
     $('espBadge').textContent = `在线 (${d.ip})`;
-    $('espLog').textContent = `已连接实体设备 ${d.board_name} · 固件 v${d.firmware_version} · 当前场景 ${d.scene_name} · ${d.fps.toFixed(1)} FPS`;
+    if (d.decor_id && DECOR_THEMES.some((t) => t.id === d.decor_id)) {
+      activeDecor = d.decor_id;
+      renderDecorChips();
+    }
+    if (typeof d.brightness === 'number') {
+      brightness = clamp(d.brightness / 100, 0.15, 1.0);
+      $('brightSlider').value = String(brightness);
+      $('brightVal').textContent = `${Math.round(brightness * 100)}%`;
+    }
+    if (typeof d.glow === 'number') {
+      glowBoost = clamp(d.glow, 0.5, 1.6);
+      $('glowSlider').value = String(glowBoost);
+      $('glowVal').textContent = `${glowBoost.toFixed(2)}×`;
+    }
+    if (typeof d.speed === 'number') {
+      speedBoost = clamp(d.speed, 0.4, 2.0);
+      $('speedSlider').value = String(speedBoost);
+      $('speedVal').textContent = `${speedBoost.toFixed(2)}×`;
+    }
+    if (typeof d.tree_theme === 'number') {
+      holidayScene.setTheme(d.tree_theme);
+      document.querySelectorAll('#treeThemeChips button').forEach((x) => x.classList.toggle('on', parseInt(x.dataset.th, 10) === d.tree_theme));
+    }
+    if (d.scene_id === 'holiday_tree') setActiveScene('tree', false);
+    else setActiveScene('reef', false);
+
+    // Pull live device roster into Studio so both sides match immediately on connect!
+    if (cat && cat.active_list) {
+      const pulled = String(cat.active_list).split(',').map((s) => s.trim()).filter(Boolean)
+        .map((tk) => tk.startsWith('custom:') ? tk.slice(7) : tk)
+        .filter((id) => Boolean(findSpec(id)));
+      if (pulled.length) {
+        activeIds = pulled;
+        rebuildSwimmers();
+      }
+    }
+    $('espLog').textContent = `已实时双向连接 ${d.board_name} · v${d.firmware_version} · ${d.scene_name} · ${d.fps.toFixed(1)} FPS（网页与实体屏已同步）`;
   } catch (e) {
     $('espBadge').textContent = '连接失败';
     $('espLog').textContent = `无法连接到 ${$('espHost').value}：请确认电脑与鱼缸在同一局域网（或热点），且浏览器允许访问局域网 HTTP。`;
@@ -562,10 +657,15 @@ $('espSyncSceneBtn').onclick = async () => {
   try {
     const targetScene = activeScene === 'reef' ? 'eco_reef' : 'holiday_tree';
     await espCall('/api/scene', 'POST', { scene_id: targetScene });
-    await espCall('/api/brightness', 'POST', { value: Math.round(brightness * 100) }).catch(() => {});
+    await espCall('/api/eco/tune', 'POST', { glow: glowBoost.toFixed(2), speed: speedBoost.toFixed(2) }).catch(() => {});
+    if (targetScene === 'reef' || targetScene === 'eco_reef') {
+      await espCall('/api/eco/decor', 'POST', { decor_id: activeDecor }).catch(() => {});
+    } else {
+      await espCall('/api/tree/theme', 'POST', { theme: holidayScene.themeIdx }).catch(() => {});
+    }
 
     if (targetScene !== 'eco_reef') {
-      $('espLog').textContent = '已同步圣诞树场景与背光亮度到实体 ESP32！';
+      $('espLog').textContent = '已同步圣诞树场景、主题与光晕/活力参数到实体 ESP32！';
       return;
     }
 
@@ -638,4 +738,8 @@ renderDecorChips();
 renderPresets();
 renderSavedVectors();
 rebuildSwimmers();
+if (location.protocol.startsWith('http') && !/^(localhost|127\.0\.0\.1)$/i.test(location.hostname)) {
+  $('espHost').value = location.origin;
+  $('espConnectBtn').click();
+}
 requestAnimationFrame(loop);

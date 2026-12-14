@@ -10,7 +10,7 @@ constexpr const char *BOARD_NAME = "ESP32-S3 N16R8 (Quad Flash)";
 constexpr const char *FIRMWARE_VERSION = "0.19-s3-n16r8";
 #else
 constexpr const char *BOARD_NAME = "Waveshare ESP32-S3-Zero N8R8";
-constexpr const char *FIRMWARE_VERSION = "0.21-s3-studio2";
+constexpr const char *FIRMWARE_VERSION = "0.30-s3-studio2";
 #endif
 constexpr const char *AP_PREFIX = "CyberFishS3";
 constexpr const char *DISPLAY_LABEL = "ST7789 / S3";
@@ -40,5 +40,9 @@ constexpr int PIN_SCK = 4;
 constexpr int PIN_MOSI = 6;
 constexpr int PIN_CS = 7;
 constexpr int PIN_DC = 10;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+constexpr uint32_t SPI_SPEED_HZ = 40000000;
+#else
 constexpr uint32_t SPI_SPEED_HZ = 27000000;
+#endif
 constexpr uint32_t FRAME_INTERVAL_MS = 50; // Target 20 FPS; actual FPS measured.
