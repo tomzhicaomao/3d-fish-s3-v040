@@ -351,6 +351,26 @@ static void configureRoutes() {
                   reinterpret_cast<const char *>(CONTROL_PAGE_GZIP), sizeof(CONTROL_PAGE_GZIP));
   });
 
+  server.on("/api/fb", HTTP_GET, [touchActivity]() {
+    touchActivity();
+    if (!frameReady || !frame.getBuffer()) {
+      server.send(503, "text/plain", "fb not ready");
+      return;
+    }
+    const size_t totalBytes = static_cast<size_t>(SCREEN_SIZE) * SCREEN_SIZE * sizeof(uint16_t);
+    server.setContentLength(totalBytes);
+    server.send(200, "application/octet-stream", "");
+    WiFiClient client = server.client();
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(frame.getBuffer());
+    size_t sent = 0;
+    while (sent < totalBytes && client.connected()) {
+      const size_t chunk = (totalBytes - sent > 4096u) ? 4096u : (totalBytes - sent);
+      const size_t n = client.write(src + sent, chunk);
+      if (n == 0) break;
+      sent += n;
+    }
+  });
+
   server.on("/api/status", HTTP_GET, [touchActivity]() {
     touchActivity();
     char response[2048];
