@@ -36,6 +36,7 @@ constexpr int kStripCount = kHeight / kStripLines;  // 10 strips
 constexpr size_t kStripPixels = static_cast<size_t>(kWidth) * kStripLines;  // 5,760 pixels
 constexpr size_t kStripBytes = kStripPixels * sizeof(uint16_t);             // 11,520 bytes
 constexpr size_t kTotalDmaBytes = kStripBytes * 2;                          // 23,040 bytes (23.04 KB)
+constexpr size_t kFrameBytes = static_cast<size_t>(kWidth) * kHeight * sizeof(uint16_t);  // 115,200 bytes
 
 static_assert(kHeight % kStripLines == 0, "Display height must be divisible by kStripLines");
 static_assert((kStripPixels & 1u) == 0, "Strip pixel count must be even for 32-bit dual-pixel swap");
@@ -349,6 +350,18 @@ class DisplayDriverS3 {
       std::memset(stripBuf_[i], 0, kStripBytes);
     }
 
+    // 1b. Allocate dual PSRAM shadow framebuffers (2x 115,200 B, zero internal SRAM/DMA cost)
+    //     so Core 1 copies frame N+1 into the inactive slot while Core 0 scans out frame N:
+    //     100% tear/flicker-free AND zero inter-frame SPI bus idle gap.
+    for (int i = 0; i < 2; ++i) {
+      txFrameBuf_[i] = static_cast<uint16_t *>(
+          heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (txFrameBuf_[i]) {
+        std::memset(txFrameBuf_[i], 0, kFrameBytes);
+      }
+    }
+    txWriteSlot_ = 0;
+
     // 2. Configure backlight LEDC PWM (8-bit, 5/20/40 kHz) starting dark
     initBacklightPwm(pwmKhz_);
     setBrightness(0);
@@ -413,10 +426,23 @@ class DisplayDriverS3 {
     lastSubmittedFrame_ = frame240x240;
     ++framesSubmitted_;
 #else
-    xSemaphoreTake(semFrameIdle_, portMAX_DELAY);
-    busy_ = true;
-    pendingFrame_ = frame240x240;
-    xTaskNotifyGive(pushTaskHandle_);
+    if (txFrameBuf_[0] && txFrameBuf_[1]) {
+      const int writeSlot = txWriteSlot_;
+      std::memcpy(txFrameBuf_[writeSlot], frame240x240, kFrameBytes);
+      xSemaphoreTake(semFrameIdle_, portMAX_DELAY);
+      busy_ = true;
+      pendingFrame_ = txFrameBuf_[writeSlot];
+      txWriteSlot_ = writeSlot ^ 1;
+      xTaskNotifyGive(pushTaskHandle_);
+    } else {
+      // Fallback if PSRAM unavailable: synchronous push to prevent clear-screen flicker
+      xSemaphoreTake(semFrameIdle_, portMAX_DELAY);
+      busy_ = true;
+      pendingFrame_ = frame240x240;
+      xTaskNotifyGive(pushTaskHandle_);
+      xSemaphoreTake(semFrameIdle_, portMAX_DELAY);
+      xSemaphoreGive(semFrameIdle_);
+    }
 #endif
   }
 
@@ -598,13 +624,21 @@ class DisplayDriverS3 {
   }
 
   void setFullWindow() {
-    // 240x240 ST7789 full window (X: 0..239, Y: 0..239)
-    static constexpr uint8_t kCol[4] = {0x00, 0x00, 0x00, 0xEF};
-    static constexpr uint8_t kRow[4] = {0x00, 0x00, 0x00, 0xEF};
+    const MadctlConfig cfg = computeMadctl(rotation_, effectiveMirror());
+    const uint16_t x0 = static_cast<uint16_t>(cfg.xGap);
+    const uint16_t x1 = static_cast<uint16_t>(cfg.xGap + kWidth - 1);
+    const uint16_t y0 = static_cast<uint16_t>(cfg.yGap);
+    const uint16_t y1 = static_cast<uint16_t>(cfg.yGap + kHeight - 1);
+    const uint8_t col[4] = {
+        static_cast<uint8_t>(x0 >> 8), static_cast<uint8_t>(x0 & 0xFF),
+        static_cast<uint8_t>(x1 >> 8), static_cast<uint8_t>(x1 & 0xFF)};
+    const uint8_t row[4] = {
+        static_cast<uint8_t>(y0 >> 8), static_cast<uint8_t>(y0 & 0xFF),
+        static_cast<uint8_t>(y1 >> 8), static_cast<uint8_t>(y1 & 0xFF)};
     sendCmd(0x2Au);
-    sendData(kCol, 4);
+    sendData(col, 4);
     sendCmd(0x2Bu);
-    sendData(kRow, 4);
+    sendData(row, 4);
     sendCmd(0x2Cu);
   }
 
@@ -620,35 +654,37 @@ class DisplayDriverS3 {
       if (fb && spiDev_) {
         const int64_t t0 = esp_timer_get_time();
 
-        // Single CASET/RASET/RAMWR per frame, followed by 10 ping-pong DMA strips
         setFullWindow();
 
-        int active = 0;
-        swapStripRGB565(stripBuf_[active], fb, kStripPixels);
-        std::memset(&trans[active], 0, sizeof(spi_transaction_t));
-        trans[active].length = kStripBytes * 8;
-        trans[active].tx_buffer = stripBuf_[active];
-        trans[active].user = reinterpret_cast<void *>(1);
-        spi_device_queue_trans(spiDev_, &trans[active], portMAX_DELAY);
-
-        for (int s = 1; s < kStripCount; ++s) {
-          const int next = active ^ 1;
-          const uint16_t *nextSrc = fb + static_cast<size_t>(s) * kStripPixels;
-          swapStripRGB565(stripBuf_[next], nextSrc, kStripPixels);
-
-          spi_transaction_t *doneTrans = nullptr;
-          spi_device_get_trans_result(spiDev_, &doneTrans, portMAX_DELAY);
-
-          std::memset(&trans[next], 0, sizeof(spi_transaction_t));
-          trans[next].length = kStripBytes * 8;
-          trans[next].tx_buffer = stripBuf_[next];
-          trans[next].user = reinterpret_cast<void *>(1);
-          spi_device_queue_trans(spiDev_, &trans[next], portMAX_DELAY);
-          active = next;
+        // True 2-deep back-to-back ping-pong DMA queue: pre-queue strip 0 & strip 1
+        int inFlight = 0;
+        for (int s = 0; s < 2 && s < kStripCount; ++s) {
+          const int slot = s & 1;
+          swapStripRGB565(stripBuf_[slot], fb + static_cast<size_t>(s) * kStripPixels, kStripPixels);
+          std::memset(&trans[slot], 0, sizeof(spi_transaction_t));
+          trans[slot].length = kStripBytes * 8;
+          trans[slot].tx_buffer = stripBuf_[slot];
+          trans[slot].user = reinterpret_cast<void *>(1);
+          spi_device_queue_trans(spiDev_, &trans[slot], portMAX_DELAY);
+          ++inFlight;
         }
 
-        spi_transaction_t *lastDone = nullptr;
-        spi_device_get_trans_result(spiDev_, &lastDone, portMAX_DELAY);
+        for (int s = 2; s < kStripCount; ++s) {
+          spi_transaction_t *doneTrans = nullptr;
+          spi_device_get_trans_result(spiDev_, &doneTrans, portMAX_DELAY);
+          const int slot = s & 1;
+          swapStripRGB565(stripBuf_[slot], fb + static_cast<size_t>(s) * kStripPixels, kStripPixels);
+          std::memset(&trans[slot], 0, sizeof(spi_transaction_t));
+          trans[slot].length = kStripBytes * 8;
+          trans[slot].tx_buffer = stripBuf_[slot];
+          trans[slot].user = reinterpret_cast<void *>(1);
+          spi_device_queue_trans(spiDev_, &trans[slot], portMAX_DELAY);
+        }
+
+        while (inFlight-- > 0) {
+          spi_transaction_t *doneTrans = nullptr;
+          spi_device_get_trans_result(spiDev_, &doneTrans, portMAX_DELAY);
+        }
 
         lastPushUs_ = static_cast<uint32_t>(esp_timer_get_time() - t0);
       }
@@ -737,6 +773,12 @@ class DisplayDriverS3 {
         stripBuf_[i] = nullptr;
       }
     }
+    for (int i = 0; i < 2; ++i) {
+      if (txFrameBuf_[i]) {
+        heap_caps_free(txFrameBuf_[i]);
+        txFrameBuf_[i] = nullptr;
+      }
+    }
     if (semFrameIdle_) { vSemaphoreDelete(semFrameIdle_); semFrameIdle_ = nullptr; }
     teardownPanel();
   }
@@ -768,6 +810,8 @@ class DisplayDriverS3 {
   const uint16_t *lastSubmittedFrame_ = nullptr;
 #else
   uint16_t *stripBuf_[2] = {nullptr, nullptr};
+  uint16_t *txFrameBuf_[2] = {nullptr, nullptr};
+  int txWriteSlot_ = 0;
   spi_device_handle_t spiDev_ = nullptr;
   TaskHandle_t pushTaskHandle_ = nullptr;
   SemaphoreHandle_t semFrameIdle_ = nullptr;

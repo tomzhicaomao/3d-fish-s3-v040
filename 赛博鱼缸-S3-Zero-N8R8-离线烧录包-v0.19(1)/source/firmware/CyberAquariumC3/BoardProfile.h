@@ -57,7 +57,7 @@ constexpr int PIN_WAKE_BTN_ALT_GPIO = 11;
 
 // P1 Display SPI clock defaults (allowed: 40 / 60 / 80 MHz)
 constexpr uint8_t SPI_SPEED_MIN_MHZ     = 40;
-constexpr uint8_t SPI_SPEED_DEFAULT_MHZ = 80;
+constexpr uint8_t SPI_SPEED_DEFAULT_MHZ = 40;
 constexpr uint8_t SPI_SPEED_MAX_MHZ     = 80;
 constexpr uint32_t SPI_SPEED_HZ         = static_cast<uint32_t>(SPI_SPEED_DEFAULT_MHZ) * 1000000u;
 
