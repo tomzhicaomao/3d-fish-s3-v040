@@ -1,13 +1,18 @@
-# macOS & editor
-.DS_Store
-*.swp
-
-# Arduino / ESP32 build artifacts & flash logs
-**/build/
-**/releases/
-**/logs/
-**/outputs/
+# Build artifacts
+.build/
+sim/headless_regression
+sim/sdl2_viewer
+*.o
+*.d
+*.bin
 *.elf
 *.map
-*.bin
-*.exe
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+__pycache__/
+*.pyc

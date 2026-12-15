@@ -1,0 +1,8 @@
+{
+  "html_bytes": 339146,
+  "gzip_bytes": 91625,
+  "transfer_reduction_percent": 73.0,
+  "source_sha256": "33cb255216a27bc8e3501eab885f9d09f52eab72e5fad87dcb84a1f31937dcaa",
+  "deterministic": true,
+  "decompression_matches": true
+}

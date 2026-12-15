@@ -1,0 +1,37 @@
+name: 3d-fish v0.40 CI
+
+on:
+  push:
+    branches: [ main, master, "refactor/**" ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  headless-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify ControlPageGzip deterministic hash
+        run: python3 "赛博鱼缸-S3-Zero-N8R8-离线烧录包-v0.19(1)/source/tools/build-control-page.py" --check
+      - name: Run PC Headless P1/P2 Regression Gates
+        run: make -C sim test
+      - name: Check Studio JS syntax
+        run: node --check studio/app.js
+
+  esp32s3-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install arduino-cli & ESP32-S3 core
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/.local/bin sh
+          export PATH="$HOME/.local/bin:$PATH"
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "Adafruit GFX Library"
+      - name: Compile CyberAquariumS3 (N8R8 Dual-OTA)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          bash "赛博鱼缸-S3-Zero-N8R8-离线烧录包-v0.19(1)/source/tools/build-firmware-s3.sh"
