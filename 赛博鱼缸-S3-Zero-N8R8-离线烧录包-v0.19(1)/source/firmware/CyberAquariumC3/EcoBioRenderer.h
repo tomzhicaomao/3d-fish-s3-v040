@@ -10,7 +10,7 @@
 
 #if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
   #include <esp_attr.h>
-  #define ECO_HOT_FN IRAM_ATTR __attribute__((optimize("O3")))
+  #define ECO_HOT_FN __attribute__((optimize("O3")))
 #else
   #define ECO_HOT_FN
 #endif
@@ -514,7 +514,7 @@ class BioCanvas {
             curG += dgX;
             curB += dbX;
 
-            if ((r | g | b) < 3) continue;
+            if ((r | g | b) < 4) continue;
 
             const uint16_t dst = row[dx];
             if (dst == 0x0000) {
@@ -522,24 +522,24 @@ class BioCanvas {
                 // Pure-black gate: disable positive Bayer dither offset and gate dim halo below floorVal
                 const int maxC = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
                 if (maxC < floorVal) continue;
-                row[dx] = rgb888to565(r, g, b);
+                row[dx] = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
               } else {
                 // Legacy floor==0 mode: preserve original Bayer 2x2 dither
                 const int d = kBayer2x2[bRow | (dx & 1)];
-                const int nr = ((r * 255) >> 8) + d;
-                const int ng = ((g * 255) >> 8) + d;
-                const int nb = ((b * 255) >> 8) + d;
-                row[dx] = rgb888to565(nr, ng, nb);
+                const int nr = (r + d > 255) ? 255 : (r + d);
+                const int ng = (g + d > 255) ? 255 : (g + d);
+                const int nb = (b + d > 255) ? 255 : (b + d);
+                row[dx] = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
               }
             } else {
-              const int d = kBayer2x2[bRow | (dx & 1)];
-              const int dr = ((dst >> 11) & 31) << 3;
-              const int dg = ((dst >> 5) & 63) << 2;
-              const int db = (dst & 31) << 3;
-              const int nr = dr + ((r * (255 - (dr >> 1))) >> 8) + d;
-              const int ng = dg + ((g * (255 - (dg >> 1))) >> 8) + d;
-              const int nb = db + ((b * (255 - (db >> 1))) >> 8) + d;
-              row[dx] = rgb888to565(nr, ng, nb);
+              // Fast multiply-free saturating additive bloom on lit pixels
+              int nr = (((dst >> 11) & 31) << 3) + r;
+              int ng = (((dst >> 5) & 63) << 2) + g;
+              int nb = ((dst & 31) << 3) + b;
+              if (nr > 255) nr = 255;
+              if (ng > 255) ng = 255;
+              if (nb > 255) nb = 255;
+              row[dx] = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
             }
           }
 

@@ -203,7 +203,7 @@ class AmbientLedS3 {
   void writeColor(RgbColor c) {
     lastColor_ = c;
 #if !defined(AQUARIUM_HOST_SIM) && defined(ARDUINO)
-    neopixelWrite(PIN_RGB_LED, c.r, c.g, c.b);
+    rgbLedWrite(PIN_RGB_LED, c.r, c.g, c.b);
 #endif
   }
 

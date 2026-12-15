@@ -22,10 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install arduino-cli & ESP32-S3 core
+      - name: Setup arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32-S3 core & libraries
         run: |
-          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=$HOME/.local/bin sh
-          export PATH="$HOME/.local/bin:$PATH"
           arduino-cli config init
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index

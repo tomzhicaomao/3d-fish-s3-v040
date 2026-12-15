@@ -43,6 +43,9 @@ constexpr int PIN_DC   = 10;
 constexpr int PIN_BL   = 1;
 
 // P2 Peripherals pins
+#ifdef PIN_RGB_LED
+#undef PIN_RGB_LED
+#endif
 constexpr int PIN_RGB_LED = 21;  // Onboard WS2812 RGB ambient LED (RMT)
 constexpr int PIN_WAKE_BTN = 0;  // Onboard BOOT button, active-low, 40ms-1.2s short press
 #if defined(AQUARIUM_WAKE_BTN_ALT_ENABLE)

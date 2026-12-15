@@ -1,3 +1,4 @@
+#include <new>
 // CyberAquarium v0.40–v0.50 (ESP32-S3 Mainline: P1 Display/Bloom + P2 Ecosystem/Thermal)
 // Target: Waveshare ESP32-S3-Zero N8R8 / N16R8 + 240x240 ST7789 SPI LCD + Prism.
 // ESP32-C3 is frozen on the v0.30 branch; mainline is strictly ESP32-S3 dual-core.
@@ -64,8 +65,10 @@ Aquarium aquarium;
 reef::Scene completeReef;
 NetServices netServices;
 CustomFishStore customFishStore;
-ecoReef::Scene ecoReefScene;
-holidayTree::Scene holidayTreeScene;
+static ecoReef::Scene *ecoReefScenePtr = nullptr;
+static holidayTree::Scene *holidayTreeScenePtr = nullptr;
+#define ecoReefScene (*ecoReefScenePtr)
+#define holidayTreeScene (*holidayTreeScenePtr)
 cosmos::Scene cosmosScene;
 earthmoon::Scene earthMoonScene;
 solar::Scene solarSystemScene;
@@ -1046,7 +1049,8 @@ static void renderAquarium(uint32_t frameIntervalUs) {
 
   stageUs[FrameTiming::kDmaWait] = dmaWaitEnd - dmaWaitStart;
   stageUs[FrameTiming::kTotal] = (dmaWaitEnd - drawStarted) + lastSimUs;
-  timing.recordStages(stageUs, frameIntervalUs);
+  const uint32_t cleanIntervalUs = (frameIntervalUs > 200000u) ? stageUs[FrameTiming::kTotal] : frameIntervalUs;
+  timing.recordStages(stageUs, cleanIntervalUs);
   timing.spiMs = displayDriver.getLastPushUs() * 0.001f;
 }
 
@@ -1104,6 +1108,15 @@ void setup() {
                   2 * SCREEN_SIZE * SCREEN_SIZE);
     return;
   }
+
+  // Allocate large scene objects (~71 KB combined) in OPI PSRAM so internal DMA SRAM stays >60 KB free
+  void *ecoMem = heap_caps_calloc(1, sizeof(ecoReef::Scene), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ecoMem) ecoMem = calloc(1, sizeof(ecoReef::Scene));
+  ecoReefScenePtr = new (ecoMem) ecoReef::Scene();
+
+  void *treeMem = heap_caps_calloc(1, sizeof(holidayTree::Scene), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!treeMem) treeMem = calloc(1, sizeof(holidayTree::Scene));
+  holidayTreeScenePtr = new (treeMem) holidayTree::Scene();
 
   aquarium.reset(esp_random());
   completeReef.reset(esp_random());

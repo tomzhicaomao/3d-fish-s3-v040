@@ -9,9 +9,7 @@
 #include <driver/ledc.h>
 #include <driver/spi_master.h>
 #include <esp_heap_caps.h>
-#include <esp_lcd_panel_io.h>
-#include <esp_lcd_panel_ops.h>
-#include <esp_lcd_panel_vendor.h>
+#include <driver/gpio.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -355,7 +353,15 @@ class DisplayDriverS3 {
     initBacklightPwm(pwmKhz_);
     setBrightness(0);
 
-    // 3. Initialize SPI2 host bus
+    // 3. Configure DC & RES GPIOs
+    gpio_config_t ioConf = {};
+    ioConf.pin_bit_mask = (1ULL << PIN_DC) | (1ULL << PIN_RES);
+    ioConf.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&ioConf);
+    gpio_set_level(static_cast<gpio_num_t>(PIN_DC), 1);
+    gpio_set_level(static_cast<gpio_num_t>(PIN_RES), 1);
+
+    // 4. Initialize SPI2 host bus with GDMA
     spi_bus_config_t busCfg = {};
     busCfg.mosi_io_num = PIN_MOSI;
     busCfg.miso_io_num = -1;
@@ -370,16 +376,15 @@ class DisplayDriverS3 {
     }
     busInitialized_ = true;
 
-    // 4. Create FreeRTOS sync primitives
-    semStripDone_ = xSemaphoreCreateBinary();
+    // 5. Create FreeRTOS sync primitives
     semFrameIdle_ = xSemaphoreCreateBinary();
-    if (!semStripDone_ || !semFrameIdle_) {
+    if (!semFrameIdle_) {
       cleanupBuffers();
       return false;
     }
     xSemaphoreGive(semFrameIdle_);
 
-    // 5. Create esp_lcd panel IO + ST7789 panel (fallback to 40 MHz if high clock fails)
+    // 6. Attach SPI device & initialize ST7789 panel (fallback to 40 MHz if high clock fails)
     if (!initPanelWithClock(spiMhz_, true)) {
       if (spiMhz_ != SPI_SPEED_MIN_MHZ && initPanelWithClock(SPI_SPEED_MIN_MHZ, true)) {
         spiMhz_ = SPI_SPEED_MIN_MHZ;
@@ -389,9 +394,9 @@ class DisplayDriverS3 {
       }
     }
 
-    // 6. Launch dedicated Core 0 high-priority DMA push task (priority 5)
+    // 7. Launch dedicated Core 0 high-priority DMA push task (priority 5)
     const BaseType_t created = xTaskCreatePinnedToCore(
-        pushTaskEntry, "disp_dma", 3072, this, 5, &pushTaskHandle_, 0);
+        pushTaskEntry, "disp_dma", 4096, this, 5, &pushTaskHandle_, 0);
     if (created != pdPASS) {
       cleanupBuffers();
       return false;
@@ -402,10 +407,6 @@ class DisplayDriverS3 {
 #endif
   }
 
-  /**
-   * Submits a 240x240 RGB565 internal SRAM framebuffer for asynchronous Core 0 DMA push.
-   * Atomically acquires the idle semaphore before waking Core 0 so immediate waitIdle() is race-free.
-   */
   void submitFrame(const uint16_t *frame240x240) {
     if (!initialized_ || !frame240x240) return;
 #if defined(AQUARIUM_HOST_SIM)
@@ -419,13 +420,11 @@ class DisplayDriverS3 {
 #endif
   }
 
-  /** Submits a frame and blocks until all 10 DMA strips have completed transmission. */
   void pushFrameSync(const uint16_t *frame240x240) {
     submitFrame(frame240x240);
     waitIdle();
   }
 
-  /** Blocks until Core 0 finishes pushing the current frame (safe before touching panel or fb). */
   void waitIdle() {
     if (!initialized_) return;
 #if !defined(AQUARIUM_HOST_SIM)
@@ -444,14 +443,12 @@ class DisplayDriverS3 {
 #endif
   }
 
-  /** Hardware MADCTL rotation (0..3) and horizontal mirror (zero CPU pixel swaps). */
   void setRotationAndMirror(uint8_t rotation, bool mirror) {
     rotation_ = rotation & 3u;
     mirror_ = mirror;
     applyMadctl();
   }
 
-  /** Temporarily disables hardware mirror (e.g. for Wi-Fi credentials or test card). */
   void setTemporaryUnmirror(bool unmirror) {
     if (temporaryUnmirror_ == unmirror) return;
     temporaryUnmirror_ = unmirror;
@@ -461,9 +458,9 @@ class DisplayDriverS3 {
   void setInvert(bool invert) {
     invert_ = invert;
 #if !defined(AQUARIUM_HOST_SIM)
-    if (initialized_ && panelHandle_) {
+    if (initialized_ && spiDev_) {
       waitIdle();
-      esp_lcd_panel_invert_color(panelHandle_, invert_);
+      sendCmd(invert_ ? 0x21u : 0x20u);
     }
 #endif
   }
@@ -471,78 +468,71 @@ class DisplayDriverS3 {
   void setDisplayEnabled(bool enabled) {
     displayEnabled_ = enabled;
 #if !defined(AQUARIUM_HOST_SIM)
-    if (initialized_ && panelHandle_) {
+    if (initialized_ && spiDev_) {
       waitIdle();
-      esp_lcd_panel_disp_on_off(panelHandle_, enabled);
+      sendCmd(enabled ? 0x29u : 0x28u);
     }
 #endif
   }
 
-  /**
-   * Runtime SPI clock reconfiguration (40 / 60 / 80 MHz).
-   * Waits for DMA idle, recreates panel IO/device at target clock, and falls back to 40 MHz on error.
-   */
-  bool setSpiMhz(uint8_t mhz) {
-    if (!isValidSpiMhz(mhz)) return false;
-    if (mhz == spiMhz_) return true;
-#if defined(AQUARIUM_HOST_SIM)
-    spiMhz_ = mhz;
-    return true;
-#else
-    if (!initialized_) {
-      spiMhz_ = mhz;
-      return true;
-    }
-    waitIdle();
-    const uint8_t prevMhz = spiMhz_;
-    teardownPanel();
-    if (initPanelWithClock(mhz, false)) {
-      spiMhz_ = mhz;
-      return true;
-    }
-    // Fallback cleanly to 40 MHz (or previous working clock)
-    if (initPanelWithClock(SPI_SPEED_MIN_MHZ, false)) {
-      spiMhz_ = SPI_SPEED_MIN_MHZ;
-    } else {
-      initPanelWithClock(prevMhz, false);
-    }
-    return false;
-#endif
-  }
-
-  /**
-   * Runtime backlight LEDC PWM frequency reconfiguration (5 / 20 / 40 kHz, 8-bit resolution).
-   */
-  bool setBacklightPwmKhz(uint8_t khz) {
-    if (!isValidBacklightPwmKhz(khz)) return false;
-    pwmKhz_ = khz;
-#if !defined(AQUARIUM_HOST_SIM)
-    initBacklightPwm(pwmKhz_);
-    setBrightness(brightness_);
-#endif
-    return true;
-  }
-
-  /** Sets backlight duty directly in [0..255]. */
-  void setBrightness(uint8_t level) {
-    brightness_ = level;
-#if !defined(AQUARIUM_HOST_SIM)
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, kBlChannel, brightness_);
-    ledc_update_duty(LEDC_LOW_SPEED_MODE, kBlChannel);
-#endif
-  }
-
-  /** Convenience helper matching percentage-based backlight settings (0..100%). */
   void setBrightnessPct(uint8_t pct, bool sleeping = false) {
     if (sleeping) {
       setBrightness(0);
       return;
     }
     const uint8_t clamped = pct > 100 ? 100 : pct;
-    setBrightness(static_cast<uint8_t>((static_cast<uint16_t>(clamped) * 255u) / 100u));
+    setBrightness(static_cast<uint8_t>((static_cast<uint16_t>(clamped) * 255u + 50u) / 100u));
   }
 
-  /** Renders Wi-Fi credentials card directly into scratch 240x240 buffer and pushes unmirrored. */
+  void setBrightness(uint8_t level0to255) {
+    brightness_ = level0to255;
+#if !defined(AQUARIUM_HOST_SIM)
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, kBlChannel, brightness_);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, kBlChannel);
+#endif
+  }
+
+  bool setBacklightPwmKhz(uint8_t khz) {
+    const uint8_t clean = sanitizeBacklightPwmKhz(khz);
+    pwmKhz_ = clean;
+#if !defined(AQUARIUM_HOST_SIM)
+    initBacklightPwm(clean);
+    setBrightness(brightness_);
+#endif
+    return true;
+  }
+
+  bool setSpiMhz(uint8_t mhz) {
+    const uint8_t clean = sanitizeSpiMhz(mhz);
+    if (clean == spiMhz_ && initialized_) return true;
+#if defined(AQUARIUM_HOST_SIM)
+    spiMhz_ = clean;
+    return true;
+#else
+    if (!initialized_) {
+      spiMhz_ = clean;
+      return true;
+    }
+    waitIdle();
+    const uint8_t prev = spiMhz_;
+    teardownPanel();
+    if (initPanelWithClock(clean, false)) {
+      spiMhz_ = clean;
+      return true;
+    }
+    if (initPanelWithClock(prev, false)) {
+      spiMhz_ = prev;
+    }
+    return false;
+#endif
+  }
+
+  void fillScreen(uint16_t *scratchFb, uint16_t color565) {
+    if (!scratchFb) return;
+    for (size_t i = 0; i < static_cast<size_t>(kWidth) * kHeight; ++i) scratchFb[i] = color565;
+    pushFrameSync(scratchFb);
+  }
+
   void showWifiInfoCard(uint16_t *fb240x240, bool staConnected, const char *ssidOrAp,
                         const char *localOrPass, const char *ipText) {
     if (!fb240x240) return;
@@ -552,7 +542,6 @@ class DisplayDriverS3 {
     pushFrameSync(fb240x240);
   }
 
-  /** Renders hardware test card directly into scratch 240x240 buffer and pushes unmirrored. */
   void showTestCard(uint16_t *fb240x240) {
     if (!fb240x240) return;
     waitIdle();
@@ -561,7 +550,6 @@ class DisplayDriverS3 {
     pushFrameSync(fb240x240);
   }
 
-  // Telemetry & state getters
   uint32_t getLastPushUs() const { return lastPushUs_; }
   uint8_t spiMhz() const { return spiMhz_; }
   uint8_t backlightPwmKhz() const { return pwmKhz_; }
@@ -581,13 +569,43 @@ class DisplayDriverS3 {
   static constexpr ledc_timer_t kBlTimer = LEDC_TIMER_0;
   static constexpr ledc_channel_t kBlChannel = LEDC_CHANNEL_0;
 
-  static bool IRAM_ATTR onColorTransDone(esp_lcd_panel_io_handle_t,
-                                         esp_lcd_panel_io_event_data_t *,
-                                         void *userCtx) {
-    auto *self = static_cast<DisplayDriverS3 *>(userCtx);
-    BaseType_t highTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(self->semStripDone_, &highTaskWoken);
-    return highTaskWoken == pdTRUE;
+  static void spiPreTransferCb(spi_transaction_t *t) {
+    const int dc = static_cast<int>(reinterpret_cast<intptr_t>(t->user));
+    gpio_set_level(static_cast<gpio_num_t>(PIN_DC), dc);
+  }
+
+  void sendCmd(uint8_t cmd) {
+    spi_transaction_t t = {};
+    t.length = 8;
+    t.tx_data[0] = cmd;
+    t.flags = SPI_TRANS_USE_TXDATA;
+    t.user = reinterpret_cast<void *>(0);
+    spi_device_polling_transmit(spiDev_, &t);
+  }
+
+  void sendData(const uint8_t *data, size_t len) {
+    if (!len) return;
+    spi_transaction_t t = {};
+    t.length = len * 8;
+    if (len <= 4) {
+      std::memcpy(t.tx_data, data, len);
+      t.flags = SPI_TRANS_USE_TXDATA;
+    } else {
+      t.tx_buffer = data;
+    }
+    t.user = reinterpret_cast<void *>(1);
+    spi_device_polling_transmit(spiDev_, &t);
+  }
+
+  void setFullWindow() {
+    // 240x240 ST7789 full window (X: 0..239, Y: 0..239)
+    static constexpr uint8_t kCol[4] = {0x00, 0x00, 0x00, 0xEF};
+    static constexpr uint8_t kRow[4] = {0x00, 0x00, 0x00, 0xEF};
+    sendCmd(0x2Au);
+    sendData(kCol, 4);
+    sendCmd(0x2Bu);
+    sendData(kRow, 4);
+    sendCmd(0x2Cu);
   }
 
   static void pushTaskEntry(void *arg) {
@@ -595,30 +613,42 @@ class DisplayDriverS3 {
   }
 
   void pushTaskLoop() {
+    spi_transaction_t trans[2];
     for (;;) {
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       const uint16_t *fb = pendingFrame_;
-      if (fb && panelHandle_) {
+      if (fb && spiDev_) {
         const int64_t t0 = esp_timer_get_time();
 
-        // Ping-pong 10 strips of 240x24 pixels:
-        // Strip 0 is swapped first, then while GDMA sends strip S, Core 0 swaps strip S+1.
+        // Single CASET/RASET/RAMWR per frame, followed by 10 ping-pong DMA strips
+        setFullWindow();
+
         int active = 0;
         swapStripRGB565(stripBuf_[active], fb, kStripPixels);
+        std::memset(&trans[active], 0, sizeof(spi_transaction_t));
+        trans[active].length = kStripBytes * 8;
+        trans[active].tx_buffer = stripBuf_[active];
+        trans[active].user = reinterpret_cast<void *>(1);
+        spi_device_queue_trans(spiDev_, &trans[active], portMAX_DELAY);
 
-        for (int s = 0; s < kStripCount; ++s) {
-          const int yStart = s * kStripLines;
-          const int yEnd = yStart + kStripLines;
-          esp_lcd_panel_draw_bitmap(panelHandle_, 0, yStart, kWidth, yEnd, stripBuf_[active]);
-
+        for (int s = 1; s < kStripCount; ++s) {
           const int next = active ^ 1;
-          if (s + 1 < kStripCount) {
-            const uint16_t *nextSrc = fb + static_cast<size_t>(s + 1) * kStripPixels;
-            swapStripRGB565(stripBuf_[next], nextSrc, kStripPixels);
-          }
-          xSemaphoreTake(semStripDone_, portMAX_DELAY);
+          const uint16_t *nextSrc = fb + static_cast<size_t>(s) * kStripPixels;
+          swapStripRGB565(stripBuf_[next], nextSrc, kStripPixels);
+
+          spi_transaction_t *doneTrans = nullptr;
+          spi_device_get_trans_result(spiDev_, &doneTrans, portMAX_DELAY);
+
+          std::memset(&trans[next], 0, sizeof(spi_transaction_t));
+          trans[next].length = kStripBytes * 8;
+          trans[next].tx_buffer = stripBuf_[next];
+          trans[next].user = reinterpret_cast<void *>(1);
+          spi_device_queue_trans(spiDev_, &trans[next], portMAX_DELAY);
           active = next;
         }
+
+        spi_transaction_t *lastDone = nullptr;
+        spi_device_get_trans_result(spiDev_, &lastDone, portMAX_DELAY);
 
         lastPushUs_ = static_cast<uint32_t>(esp_timer_get_time() - t0);
       }
@@ -648,80 +678,73 @@ class DisplayDriverS3 {
   }
 
   bool initPanelWithClock(uint8_t mhz, bool hardReset) {
-    esp_lcd_panel_io_spi_config_t ioCfg = {};
-    ioCfg.cs_gpio_num = PIN_CS;
-    ioCfg.dc_gpio_num = PIN_DC;
-    ioCfg.spi_mode = 0;
-    ioCfg.pclk_hz = static_cast<unsigned int>(mhz) * 1000000u;
-    ioCfg.trans_queue_depth = 2;
-    ioCfg.on_color_trans_done = onColorTransDone;
-    ioCfg.user_ctx = this;
-    ioCfg.lcd_cmd_bits = 8;
-    ioCfg.lcd_param_bits = 8;
+    spi_device_interface_config_t devCfg = {};
+    devCfg.clock_speed_hz = static_cast<int>(mhz) * 1000000;
+    devCfg.mode = 0;
+    devCfg.spics_io_num = PIN_CS;
+    devCfg.queue_size = 4;
+    devCfg.pre_cb = spiPreTransferCb;
+    devCfg.flags = SPI_DEVICE_NO_DUMMY;
 
-    if (esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST,
-                                 &ioCfg, &ioHandle_) != ESP_OK) {
-      ioHandle_ = nullptr;
-      return false;
-    }
-
-    esp_lcd_panel_dev_config_t panelCfg = {};
-    panelCfg.reset_gpio_num = hardReset ? PIN_RES : -1;
-    panelCfg.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
-    panelCfg.bits_per_pixel = 16;
-
-    if (esp_lcd_new_panel_st7789(ioHandle_, &panelCfg, &panelHandle_) != ESP_OK) {
-      esp_lcd_panel_io_del(ioHandle_);
-      ioHandle_ = nullptr;
-      panelHandle_ = nullptr;
+    if (spi_bus_add_device(SPI2_HOST, &devCfg, &spiDev_) != ESP_OK) {
+      spiDev_ = nullptr;
       return false;
     }
 
     if (hardReset) {
-      esp_lcd_panel_reset(panelHandle_);
-      esp_lcd_panel_init(panelHandle_);
+      gpio_set_level(static_cast<gpio_num_t>(PIN_RES), 0);
+      vTaskDelay(pdMS_TO_TICKS(20));
+      gpio_set_level(static_cast<gpio_num_t>(PIN_RES), 1);
+      vTaskDelay(pdMS_TO_TICKS(120));
+
+      sendCmd(0x01u);  // SWRESET
+      vTaskDelay(pdMS_TO_TICKS(120));
+      sendCmd(0x11u);  // SLPOUT
+      vTaskDelay(pdMS_TO_TICKS(120));
+      const uint8_t colmod = 0x55u;  // 16-bit RGB565
+      sendCmd(0x3Au);
+      sendData(&colmod, 1);
+      sendCmd(0x13u);  // NORON
     }
-    esp_lcd_panel_invert_color(panelHandle_, invert_);
+    sendCmd(invert_ ? 0x21u : 0x20u);
     applyMadctlUnlocked();
-    esp_lcd_panel_disp_on_off(panelHandle_, displayEnabled_);
+    sendCmd(displayEnabled_ ? 0x29u : 0x28u);
     return true;
   }
 
   void teardownPanel() {
-    if (panelHandle_) {
-      esp_lcd_panel_del(panelHandle_);
-      panelHandle_ = nullptr;
-    }
-    if (ioHandle_) {
-      esp_lcd_panel_io_del(ioHandle_);
-      ioHandle_ = nullptr;
+    if (spiDev_) {
+      spi_bus_remove_device(spiDev_);
+      spiDev_ = nullptr;
     }
   }
 
   void applyMadctlUnlocked() {
-    if (!panelHandle_) return;
+    if (!spiDev_) return;
     const MadctlConfig cfg = computeMadctl(rotation_, effectiveMirror());
-    esp_lcd_panel_swap_xy(panelHandle_, cfg.swapXy);
-    esp_lcd_panel_mirror(panelHandle_, cfg.mirrorX, cfg.mirrorY);
-    esp_lcd_panel_set_gap(panelHandle_, cfg.xGap, cfg.yGap);
+    uint8_t madctl = 0x00u;  // RGB order
+    if (cfg.mirrorY) madctl |= 0x80u;  // MY
+    if (cfg.mirrorX) madctl |= 0x40u;  // MX
+    if (cfg.swapXy)  madctl |= 0x20u;  // MV
+    sendCmd(0x36u);
+    sendData(&madctl, 1);
   }
 
   void cleanupBuffers() {
-    teardownPanel();
     for (int i = 0; i < 2; ++i) {
       if (stripBuf_[i]) {
         heap_caps_free(stripBuf_[i]);
         stripBuf_[i] = nullptr;
       }
     }
-    if (semStripDone_) { vSemaphoreDelete(semStripDone_); semStripDone_ = nullptr; }
     if (semFrameIdle_) { vSemaphoreDelete(semFrameIdle_); semFrameIdle_ = nullptr; }
+    teardownPanel();
   }
 #endif
 
   void applyMadctl() {
 #if !defined(AQUARIUM_HOST_SIM)
-    if (!initialized_ || !panelHandle_) return;
+    if (!initialized_ || !spiDev_) return;
     waitIdle();
     applyMadctlUnlocked();
 #endif
@@ -729,11 +752,11 @@ class DisplayDriverS3 {
 
   bool initialized_ = false;
   bool busInitialized_ = false;
-  bool invert_ = true;
+  uint8_t rotation_ = 0;
   bool mirror_ = false;
   bool temporaryUnmirror_ = false;
+  bool invert_ = true;
   bool displayEnabled_ = true;
-  uint8_t rotation_ = 0;
   uint8_t spiMhz_ = SPI_SPEED_DEFAULT_MHZ;
   uint8_t pwmKhz_ = BL_PWM_DEFAULT_KHZ;
   uint8_t brightness_ = 0;
@@ -745,12 +768,10 @@ class DisplayDriverS3 {
   const uint16_t *lastSubmittedFrame_ = nullptr;
 #else
   uint16_t *stripBuf_[2] = {nullptr, nullptr};
-  const uint16_t *volatile pendingFrame_ = nullptr;
-  esp_lcd_panel_io_handle_t ioHandle_ = nullptr;
-  esp_lcd_panel_handle_t panelHandle_ = nullptr;
-  SemaphoreHandle_t semStripDone_ = nullptr;
-  SemaphoreHandle_t semFrameIdle_ = nullptr;
+  spi_device_handle_t spiDev_ = nullptr;
   TaskHandle_t pushTaskHandle_ = nullptr;
+  SemaphoreHandle_t semFrameIdle_ = nullptr;
+  const uint16_t *volatile pendingFrame_ = nullptr;
 #endif
 };
 
