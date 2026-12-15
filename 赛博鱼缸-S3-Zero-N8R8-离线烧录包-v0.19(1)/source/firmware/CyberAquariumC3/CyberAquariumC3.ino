@@ -82,6 +82,10 @@ EcoSaveScheduler ecoSaveSched;
 EcoSnapshot latestEcoSnap{};
 SemaphoreHandle_t ecoSnapMutex = nullptr;
 SemaphoreHandle_t rosterMutex = nullptr;
+SemaphoreHandle_t fbSnapMutex = nullptr;
+SemaphoreHandle_t fbSnapDoneSem = nullptr;
+uint16_t *fbSnapBuf = nullptr;
+volatile bool fbSnapRequested = false;
 String pendingRosterCsv;
 
 const SceneInfo *activeScene = findScene(BOOT_SCENE_ID);
@@ -358,10 +362,23 @@ static void configureRoutes() {
       return;
     }
     const size_t totalBytes = static_cast<size_t>(SCREEN_SIZE) * SCREEN_SIZE * sizeof(uint16_t);
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(frame.getBuffer());
+    bool locked = false;
+    if (fbSnapMutex && fbSnapDoneSem && fbSnapBuf &&
+        xSemaphoreTake(fbSnapMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+      locked = true;
+      // Drain any stale completion token and request a tear-free end-of-frame snapshot from Core 1
+      xSemaphoreTake(fbSnapDoneSem, 0);
+      fbSnapRequested = true;
+      if (xSemaphoreTake(fbSnapDoneSem, pdMS_TO_TICKS(150)) == pdTRUE) {
+        src = reinterpret_cast<const uint8_t *>(fbSnapBuf);
+      } else {
+        fbSnapRequested = false;
+      }
+    }
     server.setContentLength(totalBytes);
     server.send(200, "application/octet-stream", "");
     WiFiClient client = server.client();
-    const uint8_t *src = reinterpret_cast<const uint8_t *>(frame.getBuffer());
     size_t sent = 0;
     while (sent < totalBytes && client.connected()) {
       const size_t chunk = (totalBytes - sent > 4096u) ? 4096u : (totalBytes - sent);
@@ -369,6 +386,7 @@ static void configureRoutes() {
       if (n == 0) break;
       sent += n;
     }
+    if (locked) xSemaphoreGive(fbSnapMutex);
   });
 
   server.on("/api/status", HTTP_GET, [touchActivity]() {
@@ -1063,6 +1081,12 @@ static void renderAquarium(uint32_t frameIntervalUs) {
 #endif
   // Zero CPU pixel-swap mirroring: hardware MADCTL handles horizontal mirror!
 
+  if (fbSnapRequested && fbSnapBuf) {
+    std::memcpy(fbSnapBuf, pixels, static_cast<size_t>(SCREEN_SIZE) * SCREEN_SIZE * sizeof(uint16_t));
+    fbSnapRequested = false;
+    if (fbSnapDoneSem) xSemaphoreGive(fbSnapDoneSem);
+  }
+
   const uint32_t dmaWaitStart = micros();
   displayDriver.submitFrame(pixels);
   const uint32_t dmaWaitEnd = micros();
@@ -1094,6 +1118,11 @@ void setup() {
 
   ecoSnapMutex = xSemaphoreCreateMutex();
   rosterMutex = xSemaphoreCreateMutex();
+  fbSnapMutex = xSemaphoreCreateMutex();
+  fbSnapDoneSem = xSemaphoreCreateBinary();
+  fbSnapBuf = static_cast<uint16_t *>(
+      heap_caps_malloc(static_cast<size_t>(SCREEN_SIZE) * SCREEN_SIZE * sizeof(uint16_t),
+                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 
   preferencesReady = settings.begin("cyberfish", false);
   uint8_t savedEcoMode = 0;

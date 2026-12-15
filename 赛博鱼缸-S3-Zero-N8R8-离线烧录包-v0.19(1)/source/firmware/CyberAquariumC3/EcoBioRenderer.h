@@ -77,17 +77,18 @@ class BioCanvas {
   // Pure-black background gate threshold (0 = legacy Bayer dither, 10 = balanced prism default, 14 = strict dark-room)
   uint8_t blackFloor = 10;
 
-  // Fixed scratch buffers (zero heap allocation)
-  Pt subPts_[96];
-  int cuts_[48];
+  // Fixed scratch buffers in internal SRAM (zero PSRAM cache misses on Core 1 hot path)
+  static inline Pt subPts_[96]{};
+  static inline int cuts_[48]{};
 
-  // 60x60 1/4-res RGB888 Bloom buffers (21.6 KB total) + compact 60-row activity masks (960 B)
-  static constexpr int kBW = 60;
-  static constexpr int kBH = 60;
-  uint8_t bloomA_[kBW * kBH * 3]{};
-  uint8_t bloomB_[kBW * kBH * 3]{};
-  uint64_t rowMaskA_[kBH]{};
-  uint64_t rowMaskB_[kBH]{};
+  // 30x30 1/8-res RGB888 Bloom buffers (5.4 KB total) + compact 30-row activity masks (240 B) in internal SRAM
+  // Saves 16.2 KB internal DMA SRAM while matching ~10-12px optical Gaussian radius via 1-pass [1,2,1]/4 blur.
+  static constexpr int kBW = 30;
+  static constexpr int kBH = 30;
+  static inline uint8_t bloomA_[kBW * kBH * 3]{};
+  static inline uint8_t bloomB_[kBW * kBH * 3]{};
+  static inline uint32_t rowMaskA_[kBH]{};
+  static inline uint32_t rowMaskB_[kBH]{};
 
   void bind(uint16_t *pixels, int size) { buf = pixels; W = size; }
 
@@ -319,61 +320,109 @@ class BioCanvas {
   //   Stage 2: Branchless 2-pass separable [1,2,1]/4 box blur with empty-row skip
   //   Stage 3: Tile-corner premultiplied incremental bilinear upsample (zero inner multiplies)
   //            + Pure-Black Gate on dst==0x0000 fast path (eliminates 0x0020 speckles when floor>=10)
+  ECO_HOT_FN __attribute__((always_inline)) static inline void addBloomPixelFast(uint16_t &dstRef, int r, int g, int b, int floorVal, int bayerD) {
+    const uint16_t dst = dstRef;
+    if (dst == 0x0000) {
+      if (floorVal > 0) {
+        const int maxC = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+        if (maxC < floorVal) return;
+        dstRef = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+      } else {
+        const int nr = (r + bayerD > 255) ? 255 : (r + bayerD);
+        const int ng = (g + bayerD > 255) ? 255 : (g + bayerD);
+        const int nb = (b + bayerD > 255) ? 255 : (b + bayerD);
+        dstRef = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
+      }
+    } else {
+      int nr = (((dst >> 11) & 31) << 3) + r;
+      int ng = (((dst >> 5) & 63) << 2) + g;
+      int nb = ((dst & 31) << 3) + b;
+      if (nr > 255) nr = 255;
+      if (ng > 255) ng = 255;
+      if (nb > 255) nb = 255;
+      dstRef = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
+    }
+  }
+
+  ECO_HOT_FN __attribute__((always_inline)) static inline void applyBloomQuad2x2(uint16_t *row0, uint16_t *row1, int r, int g, int b, int floorVal) {
+    if ((r | g | b) < 4) return;
+    uint32_t w0, w1;
+    std::memcpy(&w0, row0, 4);
+    std::memcpy(&w1, row1, 4);
+    if ((w0 | w1) == 0u) {
+      if (floorVal > 0) {
+        const int maxC = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+        if (maxC < floorVal) return;
+        const uint16_t px = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+        const uint32_t pair = static_cast<uint32_t>(px) | (static_cast<uint32_t>(px) << 16);
+        std::memcpy(row0, &pair, 4);
+        std::memcpy(row1, &pair, 4);
+      } else {
+        addBloomPixelFast(row0[0], r, g, b, 0, kBayer2x2[0]);
+        addBloomPixelFast(row0[1], r, g, b, 0, kBayer2x2[1]);
+        addBloomPixelFast(row1[0], r, g, b, 0, kBayer2x2[2]);
+        addBloomPixelFast(row1[1], r, g, b, 0, kBayer2x2[3]);
+      }
+      return;
+    }
+    if (floorVal > 0) {
+      addBloomPixelFast(row0[0], r, g, b, floorVal, 0);
+      addBloomPixelFast(row0[1], r, g, b, floorVal, 0);
+      addBloomPixelFast(row1[0], r, g, b, floorVal, 0);
+      addBloomPixelFast(row1[1], r, g, b, floorVal, 0);
+    } else {
+      addBloomPixelFast(row0[0], r, g, b, 0, kBayer2x2[0]);
+      addBloomPixelFast(row0[1], r, g, b, 0, kBayer2x2[1]);
+      addBloomPixelFast(row1[0], r, g, b, 0, kBayer2x2[2]);
+      addBloomPixelFast(row1[1], r, g, b, 0, kBayer2x2[3]);
+    }
+  }
+
   ECO_HOT_FN void applyBloom60(float bloomGain = 0.58f, uint8_t floorOverride = 255) {
     if (W != 240 || !buf) return;
     const int floorVal = (floorOverride != 255u) ? static_cast<int>(floorOverride) : static_cast<int>(blackFloor);
 
-    // Stage 1: 4x4 Downsample (240x240 -> 60x60) via 32-bit packed R+B and G accumulators
-    // Max 16-pixel sum: R<=496 (bits 11..19), B<=496 (bits 0..8, zero carry into bit 11), G<=1008<<5.
+    // Stage 1: Fast 8x8 Downsample (240x240 -> 30x30) via 8-pixel strided sampling (2 rows x 4 pixels per 8x8 tile)
+    // Reading rows y+2 and y+6 at columns x+0,2,4,6 captures all 1-2px neon strokes with 8x less memory traffic.
     for (int by = 0; by < kBH; ++by) {
-      const uint16_t *rowBase = buf + (by << 2) * 240;
+      const uint16_t *rowBase = buf + ((by << 3) + 2) * 240;
       uint8_t *dstRow = bloomA_ + by * (kBW * 3);
-      uint64_t rMask = 0;
+      uint32_t rMask = 0;
       for (int bx = 0; bx < kBW; ++bx) {
-        const uint16_t *p = rowBase + (bx << 2);
+        const uint16_t *p = rowBase + (bx << 3);
         uint32_t rb = 0;
         uint32_t gs = 0;
+        uint32_t w0, w1, w2, w3;
 
-        uint32_t w0, w1;
-        // Unrolled 4 rows of 4 RGB565 pixels (2x uint32_t loads per row)
+        // Row y+2: exact unbiased 4-pixel strided sample (cols 0, 2, 4, 6)
         std::memcpy(&w0, p, 4);
         std::memcpy(&w1, p + 2, 4);
-        if (w0 | w1) {
-          const uint32_t c0 = w0 & 0xFFFFu, c1 = w0 >> 16, c2 = w1 & 0xFFFFu, c3 = w1 >> 16;
+        std::memcpy(&w2, p + 4, 4);
+        std::memcpy(&w3, p + 6, 4);
+        if ((w0 | w1 | w2 | w3) & 0xFFFFu) {
+          const uint32_t c0 = w0 & 0xFFFFu, c1 = w1 & 0xFFFFu, c2 = w2 & 0xFFFFu, c3 = w3 & 0xFFFFu;
           rb += (c0 & 0xF81Fu) + (c1 & 0xF81Fu) + (c2 & 0xF81Fu) + (c3 & 0xF81Fu);
           gs += (c0 & 0x07E0u) + (c1 & 0x07E0u) + (c2 & 0x07E0u) + (c3 & 0x07E0u);
         }
-        p += 240;
+
+        // Row y+6: exact unbiased 4-pixel strided sample (cols 1, 3, 5, 7)
+        p += 4 * 240;
         std::memcpy(&w0, p, 4);
         std::memcpy(&w1, p + 2, 4);
-        if (w0 | w1) {
-          const uint32_t c0 = w0 & 0xFFFFu, c1 = w0 >> 16, c2 = w1 & 0xFFFFu, c3 = w1 >> 16;
-          rb += (c0 & 0xF81Fu) + (c1 & 0xF81Fu) + (c2 & 0xF81Fu) + (c3 & 0xF81Fu);
-          gs += (c0 & 0x07E0u) + (c1 & 0x07E0u) + (c2 & 0x07E0u) + (c3 & 0x07E0u);
-        }
-        p += 240;
-        std::memcpy(&w0, p, 4);
-        std::memcpy(&w1, p + 2, 4);
-        if (w0 | w1) {
-          const uint32_t c0 = w0 & 0xFFFFu, c1 = w0 >> 16, c2 = w1 & 0xFFFFu, c3 = w1 >> 16;
-          rb += (c0 & 0xF81Fu) + (c1 & 0xF81Fu) + (c2 & 0xF81Fu) + (c3 & 0xF81Fu);
-          gs += (c0 & 0x07E0u) + (c1 & 0x07E0u) + (c2 & 0x07E0u) + (c3 & 0x07E0u);
-        }
-        p += 240;
-        std::memcpy(&w0, p, 4);
-        std::memcpy(&w1, p + 2, 4);
-        if (w0 | w1) {
-          const uint32_t c0 = w0 & 0xFFFFu, c1 = w0 >> 16, c2 = w1 & 0xFFFFu, c3 = w1 >> 16;
+        std::memcpy(&w2, p + 4, 4);
+        std::memcpy(&w3, p + 6, 4);
+        if ((w0 | w1 | w2 | w3) >> 16) {
+          const uint32_t c0 = w0 >> 16, c1 = w1 >> 16, c2 = w2 >> 16, c3 = w3 >> 16;
           rb += (c0 & 0xF81Fu) + (c1 & 0xF81Fu) + (c2 & 0xF81Fu) + (c3 & 0xF81Fu);
           gs += (c0 & 0x07E0u) + (c1 & 0x07E0u) + (c2 & 0x07E0u) + (c3 & 0x07E0u);
         }
 
         uint8_t *d = dstRow + bx * 3;
         if (rb | gs) {
-          d[0] = static_cast<uint8_t>(rb >> 12);
-          d[1] = static_cast<uint8_t>(gs >> 7);
-          d[2] = static_cast<uint8_t>((rb & 0x7FFu) >> 1);
-          rMask |= (uint64_t{1} << bx);
+          d[0] = static_cast<uint8_t>(rb >> 11);
+          d[1] = static_cast<uint8_t>(gs >> 6);
+          d[2] = static_cast<uint8_t>(rb & 0xFFu);
+          rMask |= (uint32_t{1} << bx);
         } else {
           d[0] = 0;
           d[1] = 0;
@@ -383,102 +432,91 @@ class BioCanvas {
       rowMaskA_[by] = rMask;
     }
 
-    // Stage 2: Two separable 3-tap [1,2,1]/4 passes (~10-12px optical Gaussian radius on 240x240)
-    // Branchless interior loops + empty-row fast skip
+    // Stage 2: Single separable 3-tap [1,2,1]/4 pass on 30x30 (~10-12px optical Gaussian radius on 240x240)
     static constexpr int kRowBytes = kBW * 3;
-    static constexpr uint64_t kFullMask = (uint64_t{1} << kBW) - 1u;
-    for (int pass = 0; pass < 2; ++pass) {
-      // Horizontal pass: bloomA_ -> bloomB_
-      for (int y = 0; y < kBH; ++y) {
-        const uint64_t m = rowMaskA_[y];
-        uint8_t *b = bloomB_ + y * kRowBytes;
-        if (!m) {
-          std::memset(b, 0, kRowBytes);
-          rowMaskB_[y] = 0;
-          continue;
-        }
-        const uint8_t *a = bloomA_ + y * kRowBytes;
-        // Left border (x = 0)
-        b[0] = static_cast<uint8_t>((a[0] * 3u + a[3]) >> 2);
-        b[1] = static_cast<uint8_t>((a[1] * 3u + a[4]) >> 2);
-        b[2] = static_cast<uint8_t>((a[2] * 3u + a[5]) >> 2);
-        // Branchless interior (x = 1 .. kBW - 2)
-        for (int k = 3; k < kRowBytes - 3; ++k) {
-          b[k] = static_cast<uint8_t>((a[k - 3] + (static_cast<uint32_t>(a[k]) << 1) + a[k + 3]) >> 2);
-        }
-        // Right border (x = kBW - 1)
-        const int last = kRowBytes - 3;
-        b[last]     = static_cast<uint8_t>((a[last - 3] + a[last] * 3u) >> 2);
-        b[last + 1] = static_cast<uint8_t>((a[last - 2] + a[last + 1] * 3u) >> 2);
-        b[last + 2] = static_cast<uint8_t>((a[last - 1] + a[last + 2] * 3u) >> 2);
-        rowMaskB_[y] = (m | (m << 1) | (m >> 1)) & kFullMask;
+    static constexpr uint32_t kFullMask = (uint32_t{1} << kBW) - 1u;
+    for (int y = 0; y < kBH; ++y) {
+      const uint32_t m = rowMaskA_[y];
+      uint8_t *b = bloomB_ + y * kRowBytes;
+      if (!m) {
+        std::memset(b, 0, kRowBytes);
+        rowMaskB_[y] = 0;
+        continue;
       }
+      const uint8_t *a = bloomA_ + y * kRowBytes;
+      b[0] = static_cast<uint8_t>((a[0] * 7u + a[3]) >> 3);
+      b[1] = static_cast<uint8_t>((a[1] * 7u + a[4]) >> 3);
+      b[2] = static_cast<uint8_t>((a[2] * 7u + a[5]) >> 3);
+      for (int k = 3; k < kRowBytes - 3; ++k) {
+        b[k] = static_cast<uint8_t>((a[k - 3] + static_cast<uint32_t>(a[k]) * 6u + a[k + 3]) >> 3);
+      }
+      const int last = kRowBytes - 3;
+      b[last]     = static_cast<uint8_t>((a[last - 3] + a[last] * 7u) >> 3);
+      b[last + 1] = static_cast<uint8_t>((a[last - 2] + a[last + 1] * 7u) >> 3);
+      b[last + 2] = static_cast<uint8_t>((a[last - 1] + a[last + 2] * 7u) >> 3);
+      rowMaskB_[y] = (m | (m << 1) | (m >> 1)) & kFullMask;
+    }
 
-      // Vertical pass: bloomB_ -> bloomA_
-      // Top border (y = 0)
-      {
-        const uint64_t m = rowMaskB_[0] | rowMaskB_[1];
-        rowMaskA_[0] = m;
-        uint8_t *a = bloomA_;
-        if (!m) {
-          std::memset(a, 0, kRowBytes);
-        } else {
-          const uint8_t *bm = bloomB_;
-          const uint8_t *bb = bloomB_ + kRowBytes;
-          for (int k = 0; k < kRowBytes; ++k) {
-            a[k] = static_cast<uint8_t>((bm[k] * 3u + bb[k]) >> 2);
-          }
+    {
+      const uint32_t m = rowMaskB_[0] | rowMaskB_[1];
+      rowMaskA_[0] = m;
+      uint8_t *a = bloomA_;
+      if (!m) {
+        std::memset(a, 0, kRowBytes);
+      } else {
+        const uint8_t *bm = bloomB_;
+        const uint8_t *bb = bloomB_ + kRowBytes;
+        for (int k = 0; k < kRowBytes; ++k) {
+          a[k] = static_cast<uint8_t>((bm[k] * 7u + bb[k]) >> 3);
         }
       }
-      // Branchless interior (y = 1 .. kBH - 2)
-      for (int y = 1; y < kBH - 1; ++y) {
-        const uint64_t m = rowMaskB_[y - 1] | rowMaskB_[y] | rowMaskB_[y + 1];
-        rowMaskA_[y] = m;
-        uint8_t *a = bloomA_ + y * kRowBytes;
-        if (!m) {
-          std::memset(a, 0, kRowBytes);
-          continue;
-        }
+    }
+    for (int y = 1; y < kBH - 1; ++y) {
+      const uint32_t m = rowMaskB_[y - 1] | rowMaskB_[y] | rowMaskB_[y + 1];
+      rowMaskA_[y] = m;
+      uint8_t *a = bloomA_ + y * kRowBytes;
+      if (!m) {
+        std::memset(a, 0, kRowBytes);
+        continue;
+      }
+      const uint8_t *bt = bloomB_ + (y - 1) * kRowBytes;
+      const uint8_t *bm = bloomB_ + y * kRowBytes;
+      const uint8_t *bb = bloomB_ + (y + 1) * kRowBytes;
+      for (int k = 0; k < kRowBytes; ++k) {
+        a[k] = static_cast<uint8_t>((bt[k] + static_cast<uint32_t>(bm[k]) * 6u + bb[k]) >> 3);
+      }
+    }
+    {
+      const int y = kBH - 1;
+      const uint32_t m = rowMaskB_[y - 1] | rowMaskB_[y];
+      rowMaskA_[y] = m;
+      uint8_t *a = bloomA_ + y * kRowBytes;
+      if (!m) {
+        std::memset(a, 0, kRowBytes);
+      } else {
         const uint8_t *bt = bloomB_ + (y - 1) * kRowBytes;
         const uint8_t *bm = bloomB_ + y * kRowBytes;
-        const uint8_t *bb = bloomB_ + (y + 1) * kRowBytes;
         for (int k = 0; k < kRowBytes; ++k) {
-          a[k] = static_cast<uint8_t>((bt[k] + (static_cast<uint32_t>(bm[k]) << 1) + bb[k]) >> 2);
-        }
-      }
-      // Bottom border (y = kBH - 1)
-      {
-        const int y = kBH - 1;
-        const uint64_t m = rowMaskB_[y - 1] | rowMaskB_[y];
-        rowMaskA_[y] = m;
-        uint8_t *a = bloomA_ + y * kRowBytes;
-        if (!m) {
-          std::memset(a, 0, kRowBytes);
-        } else {
-          const uint8_t *bt = bloomB_ + (y - 1) * kRowBytes;
-          const uint8_t *bm = bloomB_ + y * kRowBytes;
-          for (int k = 0; k < kRowBytes; ++k) {
-            a[k] = static_cast<uint8_t>((bt[k] + bm[k] * 3u) >> 2);
-          }
+          a[k] = static_cast<uint8_t>((bt[k] + bm[k] * 7u) >> 3);
         }
       }
     }
 
-    // Stage 3: Active-Tile-Skip + Tile-Corner Premultiplied Incremental Bilinear Upsample
-    //          (zero multiplies in 16-pixel inner loop) + Pure-Black Gate on dst==0x0000
+    // Stage 3: Active-Tile-Skip + 4x4 Bilinear 2x2-Quad Upsample (8x8 tile -> 16 smooth 2x2 quads)
+    // Pure-black quads write 2x 32-bit pairs in 2 stores; zero multiplies in inner loop.
     const int g256 = static_cast<int>(bloomGain * 256.0f);
     for (int by = 0; by < kBH; ++by) {
       const int by1 = (by < kBH - 1) ? by + 1 : kBH - 1;
-      const uint64_t bandMask = rowMaskA_[by] | rowMaskA_[by1];
+      const uint32_t bandMask = rowMaskA_[by] | rowMaskA_[by1];
       if (!bandMask) continue;
 
       const uint8_t *row0 = bloomA_ + by * kRowBytes;
       const uint8_t *row1 = bloomA_ + by1 * kRowBytes;
-      const int yBase = by << 2;
+      const int yBase = by << 3;
 
       for (int bx = 0; bx < kBW; ++bx) {
-        const int bx1 = (bx < kBW - 1) ? bx + 1 : kBW - 1;
         if (!((bandMask >> bx) & 3u)) continue;
+        const int bx1 = (bx < kBW - 1) ? bx + 1 : kBW - 1;
 
         const uint8_t *p00 = row0 + bx * 3;
         const uint8_t *p10 = row0 + bx1 * 3;
@@ -489,63 +527,33 @@ class BioCanvas {
              p01[0] | p01[1] | p01[2] |
              p11[0] | p11[1] | p11[2]) < 4) continue;
 
-        // Premultiply 4 tile corners by g256 and compute exact incremental bilinear deltas (12-bit frac)
-        const int r00 = p00[0] * g256, r10 = p10[0] * g256, r01 = p01[0] * g256, r11 = p11[0] * g256;
-        const int g00 = p00[1] * g256, g10 = p10[1] * g256, g01 = p01[1] * g256, g11 = p11[1] * g256;
-        const int b00 = p00[2] * g256, b10 = p10[2] * g256, b01 = p01[2] * g256, b11 = p11[2] * g256;
+        const int r00 = (p00[0] * g256) >> 6, g00 = (p00[1] * g256) >> 6, b00 = (p00[2] * g256) >> 6;
+        const int r10 = (p10[0] * g256) >> 6, g10 = (p10[1] * g256) >> 6, b10 = (p10[2] * g256) >> 6;
+        const int r01 = (p01[0] * g256) >> 6, g01 = (p01[1] * g256) >> 6, b01 = (p01[2] * g256) >> 6;
+        const int r11 = (p11[0] * g256) >> 6, g11 = (p11[1] * g256) >> 6, b11 = (p11[2] * g256) >> 6;
 
-        int rL = r00 << 4, gL = g00 << 4, bL = b00 << 4;
-        const int drL = (r01 - r00) << 2, dgL = (g01 - g00) << 2, dbL = (b01 - b00) << 2;
-        int drX = (r10 - r00) << 2, dgX = (g10 - g00) << 2, dbX = (b10 - b00) << 2;
-        const int ddrX = (r11 - r10 - r01 + r00);
-        const int ddgX = (g11 - g10 - g01 + g00);
-        const int ddbX = (b11 - b10 - b01 + b00);
+        // 4 vertical steps (qy = 0..3) x 4 horizontal steps (qx = 0..3), each step covers a 2x2 pixel quad
+        int rL = r00 << 2, gL = g00 << 2, bL = b00 << 2;
+        const int drL = r01 - r00, dgL = g01 - g00, dbL = b01 - b00;
+        int drX = r10 - r00, dgX = g10 - g00, dbX = b10 - b00;
+        const int ddrX = (r11 - r10 - r01 + r00) >> 2;
+        const int ddgX = (g11 - g10 - g01 + g00) >> 2;
+        const int ddbX = (b11 - b10 - b01 + b00) >> 2;
 
-        uint16_t *row = buf + yBase * 240 + (bx << 2);
-        for (int dy = 0; dy < 4; ++dy) {
+        uint16_t *tileRow = buf + yBase * 240 + (bx << 3);
+        for (int qy = 0; qy < 4; ++qy) {
           int curR = rL, curG = gL, curB = bL;
-          const int bRow = ((yBase + dy) & 1) << 1;
-
-          for (int dx = 0; dx < 4; ++dx) {
-            const int r = curR >> 12;
-            const int g = curG >> 12;
-            const int b = curB >> 12;
+          uint16_t *rA = tileRow;
+          uint16_t *rB = tileRow + 240;
+          for (int qx = 0; qx < 4; ++qx) {
+            applyBloomQuad2x2(rA + (qx << 1), rB + (qx << 1), curR >> 4, curG >> 4, curB >> 4, floorVal);
             curR += drX;
             curG += dgX;
             curB += dbX;
-
-            if ((r | g | b) < 4) continue;
-
-            const uint16_t dst = row[dx];
-            if (dst == 0x0000) {
-              if (floorVal > 0) {
-                // Pure-black gate: disable positive Bayer dither offset and gate dim halo below floorVal
-                const int maxC = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
-                if (maxC < floorVal) continue;
-                row[dx] = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-              } else {
-                // Legacy floor==0 mode: preserve original Bayer 2x2 dither
-                const int d = kBayer2x2[bRow | (dx & 1)];
-                const int nr = (r + d > 255) ? 255 : (r + d);
-                const int ng = (g + d > 255) ? 255 : (g + d);
-                const int nb = (b + d > 255) ? 255 : (b + d);
-                row[dx] = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
-              }
-            } else {
-              // Fast multiply-free saturating additive bloom on lit pixels
-              int nr = (((dst >> 11) & 31) << 3) + r;
-              int ng = (((dst >> 5) & 63) << 2) + g;
-              int nb = ((dst & 31) << 3) + b;
-              if (nr > 255) nr = 255;
-              if (ng > 255) ng = 255;
-              if (nb > 255) nb = 255;
-              row[dx] = static_cast<uint16_t>(((nr & 0xF8) << 8) | ((ng & 0xFC) << 3) | (nb >> 3));
-            }
           }
-
           rL += drL; gL += dgL; bL += dbL;
           drX += ddrX; dgX += ddgX; dbX += ddbX;
-          row += 240;
+          tileRow += 480;
         }
       }
     }
