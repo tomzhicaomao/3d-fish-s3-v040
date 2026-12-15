@@ -1,14 +1,20 @@
 #pragma once
+#if !defined(AQUARIUM_HOST_SIM)
 #include <Adafruit_GFX.h>
 #include <Preferences.h>
+#include "CustomFishStore.h"
+#else
+#include <string>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include "Aquarium.h"
-#include "CustomFishStore.h"
 #include "EcoBioRenderer.h"
+#include "EcoBoids.h"
 #include "EcoSpeciesArt.h"
+#include "EcoState.h"
 #include "FastReefMath.h"
 
 namespace ecoReef {
@@ -174,10 +180,16 @@ class Scene {
   FoodItem food[kMaxFood]{};
   Bubble bubbles[kMaxBubbles]{};
   RainDrop rain[kMaxRain]{};
+#if !defined(AQUARIUM_HOST_SIM)
   CustomFishStore::LoadedSprite customSprites[kMaxCreatures]{};
   CustomFishStore::LoadedVector customVectors[kMaxCreatures]{};
-  mutable ecoBio::BioCanvas bioCanvas;
   String activeSpecList = PRESETS[0].items;
+#else
+  std::string activeSpecList = PRESETS[0].items;
+#endif
+  mutable ecoBio::BioCanvas bioCanvas;
+  EcoLifecycle ecoState;
+  EcoBoidsSchool boids;
   int decorIdx = 0;
   float glowScale = 1.05f;
   float speedScale = 1.0f;
@@ -187,11 +199,57 @@ class Scene {
   uint32_t meals = 0;
   uint32_t lastMealTimeMs = 0;
 
+  void setEcoMode(uint8_t mode) { ecoState.setMode(mode); }
+  uint8_t getEcoMode() const { return ecoState.mode; }
+  void setBoidCount(uint8_t count) {
+    const uint8_t clamped = (count > EcoBoidsSchool::kMaxBoids) ? EcoBoidsSchool::kMaxBoids : count;
+    boids.setCount(clamped);
+    ecoState.setBoidCount(clamped);
+  }
+  uint8_t getBoidCount() const { return boids.count(); }
+  float getAlgae() const { return ecoState.algae; }
+  bool isEcoDirty() const { return ecoState.dirty; }
+  void clearEcoDirty() { ecoState.clearDirty(); }
+
+  void exportSnapshot(EcoSnapshot &out) const {
+    ecoState.exportSnapshot(out);
+    out.boidCount = boids.count();
+    out.meals = std::max(meals, ecoState.meals);
+    finalizeSnapshotCrc(out);
+  }
+
+  bool importSnapshot(const EcoSnapshot &in) {
+    if (!ecoState.importSnapshot(in)) return false;
+    boids.setCount(ecoState.boidCount);
+    meals = ecoState.meals;
+    return true;
+  }
+
+  bool hasBenthicCleaner() const {
+    for (int i = 0; i < kMaxCreatures; ++i) {
+      const auto &c = creatures[i];
+      if (!c.active) continue;
+      if (c.layer == Layer::BottomBenthic) return true;
+      if (!c.isCustom && c.speciesIdx >= 0 && c.speciesIdx < SPECIES_COUNT) {
+        const char *sid = SPECIES[c.speciesIdx].id;
+        if (std::strcmp(sid, "sakura_shrimp") == 0 ||
+            std::strcmp(sid, "cherry_shrimp") == 0 ||
+            std::strcmp(sid, "crystal_shrimp") == 0 ||
+            std::strcmp(sid, "hermit_crab") == 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+#if !defined(AQUARIUM_HOST_SIM)
   void begin(Preferences &prefs, CustomFishStore &store) {
     rng_ = esp_random() ? esp_random() : 12345;
     for (int i = 0; i < kMaxBubbles; ++i) {
       bubbles[i] = {rnd(14, 202), rnd(18, 202), rnd(7, 15), (i % 3 == 0) ? 2 : 1};
     }
+    boids.reset(ecoState.boidCount, rng_ ^ 0xA5A55A5Au);
     decorIdx = findDecorIndex(prefs.getString("eco_decor", "lush_grass").c_str());
     glowScale = clampf(prefs.getFloat("eco_glow", 1.05f), 0.5f, 1.6f);
     speedScale = clampf(prefs.getFloat("eco_speed", 1.0f), 0.4f, 2.0f);
@@ -311,6 +369,95 @@ class Scene {
     activeSpecList = accepted;
     if (prefs) prefs->putString("eco_list", activeSpecList);
   }
+#else
+  void beginHost(const char *csv = PRESETS[0].items, uint32_t seed = 12345) {
+    rng_ = seed ? seed : 12345;
+    for (int i = 0; i < kMaxBubbles; ++i) {
+      bubbles[i] = {rnd(14, 202), rnd(18, 202), rnd(7, 15), (i % 3 == 0) ? 2 : 1};
+    }
+    boids.reset(ecoState.boidCount, rng_ ^ 0xA5A55A5Au);
+    applyRosterHost(csv ? csv : PRESETS[0].items);
+  }
+
+  void setDecorId(const char *id) { decorIdx = findDecorIndex(id); }
+  const char *activeDecorId() const { return DECORS[decorIdx].id; }
+
+  void applyRosterHost(const char *csv) {
+    for (auto &c : creatures) c.active = false;
+    int total = 0, jellies = 0, benthic = 0;
+    std::string accepted;
+    std::string input = csv ? csv : "";
+    size_t start = 0;
+    while (start < input.size() && total < kMaxCreatures) {
+      size_t comma = input.find(',', start);
+      if (comma == std::string::npos) comma = input.size();
+      std::string token = input.substr(start, comma - start);
+      start = comma + 1;
+      while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.erase(token.begin());
+      while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.pop_back();
+      if (token.empty()) continue;
+
+      const int idx = findSpeciesIndex(token.c_str());
+      if (idx < 0) continue;
+
+      Creature c;
+      c.active = true;
+      c.speciesIdx = idx;
+      c.layer = SPECIES[idx].layer;
+      c.phase = rnd(0, 6.28f);
+      c.gillPhase = rnd(0, 6.28f);
+      c.pecPhase = rnd(0, 6.28f);
+      c.gaitPeriod = rnd(2.0f, 3.1f);
+      c.gaitTime = rnd(0, c.gaitPeriod);
+      c.spontaneousTimer = rnd(3.0f, 7.5f);
+      c.cruiseDir = (total % 2 == 0) ? 1 : -1;
+      c.right = (c.cruiseDir > 0);
+      c.heading = c.right ? 0.0f : 3.14159265f;
+      const BodyShape sh = SPECIES[idx].shape;
+      c.isWing3D = (sh == BodyShape::ClassicRay || sh == BodyShape::MantaRay || sh == BodyShape::SeaTurtle);
+      c.roll = (sh == BodyShape::ClassicRay) ? 0.65f : (sh == BodyShape::MantaRay ? 0.56f : (sh == BodyShape::SeaTurtle ? 0.52f : 0.0f));
+      c.cruise = SPECIES[idx].speed * 20.5f;
+      c.bodyRadius = SPECIES[idx].baseSize * 1.55f;
+
+      if (c.layer == Layer::TopJelly) {
+        if (jellies >= 2) continue;
+        c.x = 52.0f + jellies * 108.0f; c.y = 40.0f + jellies * 20.0f; c.z = (jellies ? 12.0f : -12.0f);
+        c.targetX = rnd(38, 178); c.targetY = rnd(32, 82);
+        ++jellies;
+      } else if (c.layer == Layer::BottomBenthic) {
+        if (benthic >= 2) continue;
+        c.x = 48.0f + benthic * 116.0f; c.y = 186.0f + benthic * 6.0f; c.z = 0;
+        c.targetX = rnd(34, 182); c.targetY = c.y;
+        ++benthic;
+      } else {
+        const float laneFrac = (total + 0.5f) / 6.5f;
+        c.homeY = std::max(40.0f, std::min(168.0f, 38.0f + laneFrac * 126.0f));
+        c.homeZ = ((total % 3) - 1) * (c.isWing3D ? 18.0f : 13.0f);
+        c.x = c.right ? (40.0f + (total * 27) % 60) : (176.0f - (total * 27) % 60);
+        c.y = c.homeY;
+        c.z = c.homeZ;
+        c.goalY = c.homeY;
+        c.speed = c.cruise;
+        c.vx = c.cruiseDir * c.cruise;
+        const float seg = spineSegLen(c);
+        const float hx = reef::fastCos(c.heading), hz = reef::fastSin(c.heading);
+        for (int i = 0; i < kSpineNodes; ++i) {
+          c.spx[i] = c.x - hx * seg * i;
+          c.spy[i] = c.y;
+          c.spz[i] = c.z - hz * seg * i;
+        }
+      }
+      creatures[total++] = c;
+      if (!accepted.empty()) accepted += ',';
+      accepted += token;
+    }
+    if (total == 0) {
+      applyRosterHost(PRESETS[0].items);
+      return;
+    }
+    activeSpecList = accepted;
+  }
+#endif
 
   int activeCount() const { int n = 0; for (const auto &c : creatures) if (c.active) ++n; return n; }
   int activeFoodCount() const { int n = 0; for (const auto &f : food) if (f.active) ++n; return n; }
@@ -322,12 +469,20 @@ class Scene {
         ++added;
       }
     }
+    if (added > 0) {
+      ecoState.onTankFeed(1.0f, activeCount());
+      meals = std::max(meals, ecoState.meals);
+    }
     return added;
   }
   void triggerFountain() { fountainUntil = time + 4.5f; }
 
   void update(float dt, bool isRaining) {
-    dt = std::max(0.001f, std::min(0.08f, dt * clampf(speedScale, 0.4f, 2.0f)));
+    const float rawDt = (std::isfinite(dt) && dt > 0.0f) ? dt : 0.0f;
+    if (rawDt > 0.0f) {
+      ecoState.step(rawDt, hasBenthicCleaner(), activeCount());
+    }
+    dt = std::max(0.001f, std::min(0.08f, rawDt * clampf(speedScale, 0.4f, 2.0f)));
     time += dt;
     if (time >= nextCurrent) {
       targetCx = rnd(-0.42f, 0.42f);
@@ -365,15 +520,18 @@ class Scene {
       if (!c.active) continue;
       if (c.chew > 0) c.chew = std::max(0.0f, c.chew - dt);
 
+      const bool weakened = (ci < EcoLifecycle::kMaxFish && ecoState.fish[ci].weakened != 0);
+      const float weakScale = weakened ? 0.45f : 1.0f;
+
       if (c.layer == Layer::TopJelly) {
-        c.phase += dt * 1.45f;
+        c.phase += dt * 1.45f * weakScale;
         const float dx = c.targetX - c.x, dy = c.targetY - c.y;
         const float dist = std::sqrt(dx * dx + dy * dy);
         if (dist < 14.0f || rnd(0, 1000) < 4) {
-          c.targetX = rnd(34, 182); c.targetY = rnd(30, 86);
+          c.targetX = rnd(34, 182); c.targetY = weakened ? rnd(70, 96) : rnd(30, 86);
         }
         const float pulse = -0.22f * reef::fastCos(c.phase * 1.57f - 0.85f);
-        const float spd = 6.2f * std::max(0.55f, std::min(1.0f, dist / 24.0f));
+        const float spd = 6.2f * weakScale * std::max(0.55f, std::min(1.0f, dist / 24.0f));
         const float dSafe = std::max(1.0f, dist);
         c.vx = approach(c.vx, (dx / dSafe) * spd + worldCx * 3.0f, 6.0f * dt);
         c.vy = approach(c.vy, (dy / dSafe) * spd + pulse * 16.0f, 6.0f * dt);
@@ -393,14 +551,16 @@ class Scene {
         if (bestF >= 0) {
           c.targetX = food[bestF].x;
           if (std::hypot(food[bestF].x - c.x, food[bestF].y - c.y) < 16.0f) {
-            food[bestF].active = false; c.chew = 0.8f; ++meals; lastMealTimeMs = millis();
+            food[bestF].active = false; c.chew = 0.8f;
+            ecoState.onFeed(ci, 0.35f);
+            ++meals; lastMealTimeMs = nowMs();
           }
         } else if (std::fabs(c.targetX - c.x) < 6.0f) {
           c.pauseTimer -= dt;
           if (c.pauseTimer <= 0) { c.targetX = rnd(28, 188); c.pauseTimer = rnd(0.8f, 2.2f); }
         }
         const float dx = c.targetX - c.x;
-        const float tvx = (std::fabs(dx) > 4.0f) ? ((dx > 0 ? 1.0f : -1.0f) * (bestF >= 0 ? 24.0f : 14.0f)) : 0.0f;
+        const float tvx = (std::fabs(dx) > 4.0f) ? ((dx > 0 ? 1.0f : -1.0f) * (bestF >= 0 ? 24.0f : 14.0f) * weakScale) : 0.0f;
         c.vx = approach(c.vx, tvx, 30.0f * dt);
         c.x = clampf(c.x + c.vx * dt, 24.0f, 192.0f);
         if (std::fabs(c.vx) > 1.5f) c.right = c.vx > 0;
@@ -420,7 +580,8 @@ class Scene {
         if (d < 14.0f) {
           food[fi].active = false; c.chew = 0.7f;
           c.growth = std::min(1.18f, c.growth + 0.015f);
-          ++meals; lastMealTimeMs = millis();
+          ecoState.onFeed(ci, 0.35f);
+          ++meals; lastMealTimeMs = nowMs();
         } else if (d < bestDist) { bestDist = d; bestF = fi; }
       }
 
@@ -461,6 +622,9 @@ class Scene {
       if (bestF >= 0) {
         if (std::fabs(food[bestF].x - c.x) > 14.0f) c.cruiseDir = (food[bestF].x >= c.x) ? 1 : -1;
         tx = food[bestF].x; ty = food[bestF].y; excitement = 0.65f;
+      } else if (weakened) {
+        // Weakened fish gently descend and hide near bottom decor (y ~ 185..215 in 240-space -> 166..193 in 216-space)
+        ty = clampf(174.0f + static_cast<float>(ci % 4) * 5.0f, 166.0f, 193.0f);
       }
 
       // 4. Boids Vertical Separation + Forward Yield (zero fish stacking / clipping!)
@@ -487,7 +651,7 @@ class Scene {
 
       const float pauseScale = (c.pauseTimer > 0 && excitement < 0.2f) ? 0.18f : 1.0f;
       const float turnSlow = 1.0f - 0.30f * std::min(1.0f, std::fabs(c.yawRate) / 1.9f);
-      const float spdMult = (inBurst ? (1.02f + 0.34f * burstEnv) : 0.70f) * (1.0f + excitement * 0.40f) * (1.0f - yieldBrake) * pauseScale * turnSlow;
+      const float spdMult = (inBurst ? (1.02f + 0.34f * burstEnv) : 0.70f) * (1.0f + excitement * 0.40f) * (1.0f - yieldBrake) * pauseScale * turnSlow * weakScale;
       c.speed = approach(c.speed, c.cruise * spdMult, (inBurst ? 26.0f : 10.0f) * dt);
 
       // Continuous speed- & turn-coupled tail undulation (matches bio-behavior.js L930-932, zero sudden whip!)
@@ -530,7 +694,7 @@ class Scene {
       c.vy = sp_ * c.speed;
       const float hardMargin = c.isWing3D ? 36.0f : clampf(physLen * 0.42f + 12.0f, 24.0f, 44.0f);
       c.x = clampf(c.x + c.vx * dt, hardMargin, 216.0f - hardMargin);
-      c.y = clampf(c.y + c.vy * dt + reef::fastSin(time * 1.9f + ci * 1.7f) * 1.1f * dt, 30.0f, 178.0f);
+      c.y = clampf(c.y + c.vy * dt + reef::fastSin(time * 1.9f + ci * 1.7f) * 1.1f * dt, 30.0f, weakened ? 194.0f : 178.0f);
       c.z = clampf(c.z + cp * sh * c.speed * dt, -zLim, zLim);
       c.right = (ch >= 0);
 
@@ -538,13 +702,41 @@ class Scene {
         updateSpineChain(c);
       }
     }
+
+    // Step lightweight neon boids school with predator / large-creature scatter
+    if (boids.count() > 0) {
+      BoidThreat threats[kMaxCreatures];
+      int threatCount = 0;
+      constexpr float kWorldTo240 = 240.0f / static_cast<float>(Aquarium::kSize);
+      for (int ci = 0; ci < kMaxCreatures; ++ci) {
+        const auto &c = creatures[ci];
+        if (!c.active) continue;
+        bool isPred = false;
+        float rad = c.bodyRadius * kWorldTo240;
+        if (!c.isCustom && c.speciesIdx >= 0 && c.speciesIdx < SPECIES_COUNT) {
+          const BodyShape sh = SPECIES[c.speciesIdx].shape;
+          if (sh == BodyShape::NeonShark || sh == BodyShape::WhaleShark ||
+              sh == BodyShape::Barracuda || sh == BodyShape::MorayEel ||
+              sh == BodyShape::MantaRay) {
+            isPred = true;
+          }
+          if (SPECIES[c.speciesIdx].baseSize >= 13) {
+            rad = std::max(rad, 15.0f);
+          }
+        }
+        threats[threatCount++] = {c.x * kWorldTo240, c.y * kWorldTo240, rad, isPred};
+      }
+      boids.step(dt, threats, threatCount);
+    }
   }
 
+#if !defined(AQUARIUM_HOST_SIM)
   void render(GFXcanvas16 &canvas, float dayPhase, bool showClock, int clkH, int clkM, bool clkOk) {
     renderNative(canvas.getBuffer(), Aquarium::kSize, dayPhase, showClock, clkH, clkM, clkOk);
   }
+#endif
 
-  void renderNative(uint16_t *buf, int W, float /*dayPhase*/, bool showClock, int clkH, int clkM, bool clkOk) {
+  void renderNative(uint16_t *buf, int W, float /*dayPhase*/, bool showClock, int clkH, int clkM, bool clkOk, uint32_t (*nowUsFn)() = nullptr, uint32_t *stageUs = nullptr) {
     if (!buf || W <= 0) return;
     stride_ = W;
     coordScale_ = static_cast<float>(W) / static_cast<float>(Aquarium::kSize);
@@ -552,8 +744,16 @@ class Scene {
 
     std::memset(buf, 0, static_cast<size_t>(W) * W * sizeof(uint16_t));
 
+    auto stamp = [&]() -> uint32_t { return nowUsFn ? nowUsFn() : 0u; };
+    uint32_t t0 = stamp();
     const auto &dec = DECORS[decorIdx];
     if (dec.style != 8) drawNeonDecorBack(buf, dec);
+    uint32_t t1 = stamp();
+    if (stageUs) stageUs[1] = t1 - t0; // kBg
+
+    if (ecoState.algae > 0.15f) drawBenthicAlgae();
+    uint32_t t2 = stamp();
+    if (stageUs) stageUs[2] = t2 - t1; // kAlgae
 
     for (const auto &r : rain) {
       if (!r.active) continue;
@@ -571,6 +771,8 @@ class Scene {
       if (!f.active) continue;
       bioCanvas.drawGlowDot(sx(f.x), sy(f.y), f.sinking ? 0xFC84 : 0xFF4C);
     }
+    uint32_t t3 = stamp();
+    if (stageUs) stageUs[5] = t3 - t2; // kParticles
 
     // Depth-sort creatures back-to-front (+z far -> -z near)
     int order[kMaxCreatures];
@@ -582,28 +784,73 @@ class Scene {
       order[j + 1] = key;
     }
 
+    // Mid-water schooling neon boids drawn before Bloom so they pick up natural neon glow
+    if (boids.count() > 0) {
+      boids.draw(bioCanvas, glowScale);
+    }
+    uint32_t t4 = stamp();
+    if (stageUs) stageUs[4] = t4 - t3; // kBoids
+
     for (int k = 0; k < nActive; ++k) {
       const auto &c = creatures[order[k]];
       if (c.isCustom) {
+#if !defined(AQUARIUM_HOST_SIM)
         if (c.isVectorCustom) drawCustomVector(buf, c);
         else drawCustomSpriteNative(buf, c);
+#endif
       } else {
         drawNeonSpecies(buf, c);
       }
     }
 
     if (dec.style != 8) drawNeonDecorFront(buf, dec);
+    uint32_t t5 = stamp();
+    if (stageUs) stageUs[3] = t5 - t4; // kAnimals
 
     // Translucent 60x60 optical Bloom scaled live by Studio glowSlider (default 1.05 -> 0.61)
     bioCanvas.applyBloom60(clampf(0.58f * glowScale, 0.18f, 1.15f));
+    uint32_t t6 = stamp();
+    if (stageUs) stageUs[6] = t6 - t5; // kBloom
 
     if (showClock && clkOk) drawMiniClock(buf, W - 31, 6, clkH, clkM, 0x5EBD);
+    uint32_t t7 = stamp();
+    if (stageUs) stageUs[7] = t7 - t6; // kHud
   }
 
  private:
   int stride_ = Aquarium::kSize;
   float coordScale_ = 1.0f;
   uint32_t rng_ = 12345;
+
+  inline uint32_t nowMs() const {
+#if !defined(AQUARIUM_HOST_SIM)
+    return millis();
+#else
+    return static_cast<uint32_t>(time * 1000.0f);
+#endif
+  }
+
+  void drawBenthicAlgae() const {
+    const float t = clampf((ecoState.algae - 0.15f) / 0.85f, 0.0f, 1.0f);
+    if (t <= 0.01f) return;
+    const int count = 5 + static_cast<int>(t * 13.0f);
+    const float gain = 0.24f + 0.38f * t;
+    const float yBase = static_cast<float>(stride_ - 2);
+    static constexpr uint16_t kAlgaeCols[3] = {0x1688, 0x274A, 0x47EC};
+    for (int i = 0; i < count; ++i) {
+      const float rx = (16.0f + (static_cast<float>(i) + 0.5f) * (184.0f / static_cast<float>(count))) * coordScale_;
+      const float h = (7.0f + static_cast<float>((i * 7) % 11) + 10.0f * t) * coordScale_;
+      const float sw1 = reef::fastSin(time * 1.15f + i * 0.9f) * (2.6f * coordScale_);
+      const float sw2 = reef::fastSin(time * 1.45f + i * 1.3f + 0.8f) * (4.4f * coordScale_);
+      const float mx = rx + sw1;
+      const float my = yBase - h * 0.52f;
+      const float tx = rx + sw2;
+      const float ty = yBase - h;
+      const uint16_t col = kAlgaeCols[i % 3];
+      bioCanvas.drawAaSeg(rx, yBase, mx, my, col, gain * 0.85f, false, false);
+      bioCanvas.drawAaSeg(mx, my, tx, ty, col, gain, false, false);
+    }
+  }
 
   inline int sx(float x) const { return static_cast<int>(x * coordScale_); }
   inline int sy(float y) const { return static_cast<int>(y * coordScale_); }
@@ -1042,6 +1289,7 @@ class Scene {
                                dir, depthFade, turning, project);
   }
 
+#if !defined(AQUARIUM_HOST_SIM)
   void drawCustomVector(uint16_t * /*buf*/, const Creature &c) const {
     if (c.customSlot < 0 || c.customSlot >= kMaxCreatures) return;
     const auto &vf = customVectors[c.customSlot];
@@ -1087,6 +1335,7 @@ class Scene {
       }
     }
   }
+#endif
 };
 
 }  // namespace ecoReef

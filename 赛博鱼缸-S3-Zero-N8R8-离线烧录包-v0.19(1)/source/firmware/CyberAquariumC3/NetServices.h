@@ -5,13 +5,73 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <time.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+// ── NVS diff-before-write helpers (avoid unnecessary Flash wear) ──────────────
+inline bool nvsPutBoolIfChanged(Preferences &prefs, const char *key, bool val) {
+  if (!prefs.isKey(key) || prefs.getBool(key, !val) != val) {
+    prefs.putBool(key, val);
+    return true;
+  }
+  return false;
+}
+
+inline bool nvsPutUCharIfChanged(Preferences &prefs, const char *key, uint8_t val) {
+  const uint8_t sentinel = static_cast<uint8_t>(val ^ 0xFFu);
+  if (!prefs.isKey(key) || prefs.getUChar(key, sentinel) != val) {
+    prefs.putUChar(key, val);
+    return true;
+  }
+  return false;
+}
+
+inline bool nvsPutIntIfChanged(Preferences &prefs, const char *key, int32_t val) {
+  const int32_t sentinel = (val == INT32_MIN) ? 0 : (val - 1);
+  if (!prefs.isKey(key) || prefs.getInt(key, sentinel) != val) {
+    prefs.putInt(key, val);
+    return true;
+  }
+  return false;
+}
+
+inline bool nvsPutFloatIfChanged(Preferences &prefs, const char *key, float val) {
+  if (!prefs.isKey(key) || std::fabs(prefs.getFloat(key, val + 1.0f) - val) > 1e-5f) {
+    prefs.putFloat(key, val);
+    return true;
+  }
+  return false;
+}
+
+inline bool nvsPutStringIfChanged(Preferences &prefs, const char *key, const String &val) {
+  if (!prefs.isKey(key) || prefs.getString(key, "") != val) {
+    prefs.putString(key, val);
+    return true;
+  }
+  return false;
+}
 
 /**
- * Manages STA/AP smart Wi-Fi provisioning, mDNS (cyberfish.local),
- * NTP time sync, day/night rhythm, scheduled display sleep, and Open-Meteo weather sync.
+ * Manages STA/AP smart Wi-Fi provisioning, async non-blocking Wi-Fi scanning,
+ * mDNS (cyberfish.local), NTP time sync, day/night rhythm, scheduled display sleep,
+ * thermal RF sleep coordination, and Open-Meteo weather sync on Core 0.
  */
 class NetServices {
  public:
+  enum class WifiScanState : uint8_t { Idle = 0, Scanning = 1, Done = 2 };
+
+  struct ScannedNetwork {
+    String ssid;
+    int32_t rssi = -100;
+    bool secure = false;
+  };
+
+  static constexpr size_t kMaxScanResults = 12;
+  static constexpr uint32_t kScanTimeoutMs = 12000;
+  static constexpr uint32_t kWeatherTimeoutMs = 2500;
+
   bool staConnected = false;
   bool apActive = false;
   bool mdnsReady = false;
@@ -40,6 +100,16 @@ class NetServices {
   bool isSnowing = false;
   uint32_t lastWeatherSyncMs = 0;
 
+  // Thermal sleep coordination (Core 0)
+  bool weatherSyncDone = false;
+  bool wifiThermalSleep = false;
+  bool wifiSleeping = false;
+
+  // Async non-blocking Wi-Fi scan state machine
+  WifiScanState scanState = WifiScanState::Idle;
+  std::vector<ScannedNetwork> scannedNetworks;
+  uint32_t scanStartedMs = 0;
+
   // Pending async STA reconnect trigger
   bool pendingReconnect = false;
   uint32_t pendingReconnectAt = 0;
@@ -61,38 +131,49 @@ class NetServices {
     cityName = prefs.getString("w_city", "Beijing");
     cityLat = prefs.getFloat("w_lat", 39.9042f);
     cityLon = prefs.getFloat("w_lon", 116.4074f);
+    wifiThermalSleep = prefs.getBool("w_therm", false);
+    weatherSyncDone = !weatherEnabled;
   }
 
   void saveWifi(Preferences &prefs, const String &ssid, const String &pass) {
     staSsid = ssid;
     staPass = pass;
-    prefs.putString("w_ssid", staSsid);
-    prefs.putString("w_pass", staPass);
+    nvsPutStringIfChanged(prefs, "w_ssid", staSsid);
+    nvsPutStringIfChanged(prefs, "w_pass", staPass);
   }
 
   void clearWifi(Preferences &prefs) {
     staSsid = "";
     staPass = "";
-    prefs.remove("w_ssid");
-    prefs.remove("w_pass");
+    if (prefs.isKey("w_ssid")) prefs.remove("w_ssid");
+    if (prefs.isKey("w_pass")) prefs.remove("w_pass");
   }
 
   void saveOrnamentConfig(Preferences &prefs) {
-    prefs.putBool("d_clk", showClock);
-    prefs.putBool("d_dn", dayNightEnabled);
-    prefs.putBool("d_wth", weatherEnabled);
-    prefs.putBool("d_slp", sleepEnabled);
-    prefs.putUChar("d_ss", sleepStartHour);
-    prefs.putUChar("d_se", sleepEndHour);
-    prefs.putString("w_city", cityName);
-    prefs.putFloat("w_lat", cityLat);
-    prefs.putFloat("w_lon", cityLon);
+    nvsPutBoolIfChanged(prefs, "d_clk", showClock);
+    nvsPutBoolIfChanged(prefs, "d_dn", dayNightEnabled);
+    nvsPutBoolIfChanged(prefs, "d_wth", weatherEnabled);
+    nvsPutBoolIfChanged(prefs, "d_slp", sleepEnabled);
+    nvsPutUCharIfChanged(prefs, "d_ss", sleepStartHour);
+    nvsPutUCharIfChanged(prefs, "d_se", sleepEndHour);
+    nvsPutStringIfChanged(prefs, "w_city", cityName);
+    nvsPutFloatIfChanged(prefs, "w_lat", cityLat);
+    nvsPutFloatIfChanged(prefs, "w_lon", cityLon);
+    nvsPutBoolIfChanged(prefs, "w_therm", wifiThermalSleep);
+    if (!weatherEnabled) weatherSyncDone = true;
+  }
+
+  void saveThermalSleep(Preferences &prefs, bool enabled) {
+    wifiThermalSleep = enabled;
+    nvsPutBoolIfChanged(prefs, "w_therm", wifiThermalSleep);
   }
 
   bool begin() {
     staConnected = false;
     apActive = false;
     mdnsReady = false;
+    wifiSleeping = false;
+    scanState = WifiScanState::Idle;
 
     if (staSsid.length() > 0) {
       WiFi.mode(WIFI_STA);
@@ -125,7 +206,145 @@ class NetServices {
     pendingReconnectAt = millis() + delayMs;
   }
 
+  // ── Async Non-Blocking Wi-Fi Scan State Machine ─────────────────────────────
+  bool triggerAsyncScan() {
+    if (wifiSleeping) return false;
+    if (scanState == WifiScanState::Scanning) return true;
+
+    const wifi_mode_t mode = WiFi.getMode();
+    if (mode == WIFI_OFF) return false;
+    if (mode == WIFI_AP) {
+      WiFi.mode(WIFI_AP_STA);
+    }
+
+    WiFi.scanDelete();
+    const int16_t rc = WiFi.scanNetworks(true, false);
+    if (rc == WIFI_SCAN_RUNNING || rc >= 0) {
+      scanState = WifiScanState::Scanning;
+      scanStartedMs = millis();
+      return true;
+    }
+    return false;
+  }
+
+  void pollAsyncScan() {
+    if (wifiSleeping || scanState != WifiScanState::Scanning) return;
+
+    const int16_t n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) {
+      if (millis() - scanStartedMs > kScanTimeoutMs) {
+        WiFi.scanDelete();
+        scanState = WifiScanState::Done;
+      }
+      return;
+    }
+
+    if (n >= 0) {
+      std::vector<ScannedNetwork> found;
+      found.reserve(static_cast<size_t>(n));
+      for (int16_t i = 0; i < n; ++i) {
+        const String ssid = WiFi.SSID(i);
+        if (ssid.isEmpty()) continue;
+        const int32_t rssi = WiFi.RSSI(i);
+        const bool secure = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+
+        bool merged = false;
+        for (auto &existing : found) {
+          if (existing.ssid == ssid) {
+            if (rssi > existing.rssi) {
+              existing.rssi = rssi;
+              existing.secure = secure;
+            }
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          found.push_back(ScannedNetwork{ssid, rssi, secure});
+        }
+      }
+
+      std::sort(found.begin(), found.end(),
+                [](const ScannedNetwork &a, const ScannedNetwork &b) {
+                  return a.rssi > b.rssi;
+                });
+      if (found.size() > kMaxScanResults) {
+        found.resize(kMaxScanResults);
+      }
+      scannedNetworks = std::move(found);
+      WiFi.scanDelete();
+      scanState = WifiScanState::Done;
+      return;
+    }
+
+    // WIFI_SCAN_FAILED or unexpected negative code
+    WiFi.scanDelete();
+    scanState = WifiScanState::Done;
+  }
+
+  String scanResultJson() {
+    if (!wifiSleeping) {
+      if (scanState == WifiScanState::Idle) {
+        triggerAsyncScan();
+      } else if (scanState == WifiScanState::Scanning) {
+        pollAsyncScan();
+      }
+    }
+
+    String out;
+    out.reserve(64 + scannedNetworks.size() * 64);
+    out += "{\"status\":\"";
+    out += (scanState == WifiScanState::Scanning) ? "scanning" : "done";
+    out += "\",\"networks\":[";
+    for (size_t i = 0; i < scannedNetworks.size(); ++i) {
+      if (i > 0) out += ',';
+      out += "{\"ssid\":";
+      out += escapeJsonString(scannedNetworks[i].ssid);
+      out += ",\"rssi\":";
+      out += String(scannedNetworks[i].rssi);
+      out += ",\"secure\":";
+      out += scannedNetworks[i].secure ? "true" : "false";
+      out += '}';
+    }
+    out += "]}";
+    return out;
+  }
+
+  // ── Thermal Sleep Coordination ──────────────────────────────────────────────
+  void enterWifiThermalSleep() {
+    if (wifiSleeping) return;
+    if (scanState == WifiScanState::Scanning) {
+      WiFi.scanDelete();
+      scanState = WifiScanState::Idle;
+    }
+    MDNS.end();
+    mdnsReady = false;
+    WiFi.softAPdisconnect(true);
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    staConnected = false;
+    apActive = false;
+    pendingReconnect = false;
+    wifiSleeping = true;
+  }
+
+  bool wakeWifiFromThermalSleep() {
+    if (!wifiSleeping && (staConnected || apActive)) return true;
+    wifiSleeping = false;
+    return begin();
+  }
+
+  bool canEnterThermalSleep() const {
+    if (!wifiThermalSleep || wifiSleeping) return false;
+    if (!staConnected) return false;
+    return timeSynced && (weatherSyncDone || !weatherEnabled);
+  }
+
   void update() {
+    if (wifiSleeping) return;
+
+    pollAsyncScan();
+
     if (pendingReconnect && static_cast<int32_t>(millis() - pendingReconnectAt) >= 0) {
       pendingReconnect = false;
       begin();
@@ -146,7 +365,9 @@ class NetServices {
       }
     }
 
-    if (staConnected && weatherEnabled) {
+    if (!weatherEnabled) {
+      weatherSyncDone = true;
+    } else if (staConnected) {
       const uint32_t now = millis();
       if (lastWeatherSyncMs == 0 || now - lastWeatherSyncMs > 1800000UL) {
         if (lastWeatherSyncMs == 0 && now < 4000) return;
@@ -197,12 +418,30 @@ class NetServices {
   }
 
   String currentIp() const {
+    if (wifiSleeping) return "SLEEP";
     if (staConnected) return WiFi.localIP().toString();
     if (apActive) return WiFi.softAPIP().toString();
     return "--";
   }
 
  private:
+  static String escapeJsonString(const String &src) {
+    String out;
+    out.reserve(src.length() + 4);
+    out += '"';
+    for (size_t i = 0; i < src.length(); ++i) {
+      const char c = src[i];
+      if (c == '"' || c == '\\') {
+        out += '\\';
+        out += c;
+      } else if (static_cast<uint8_t>(c) >= 0x20) {
+        out += c;
+      }
+    }
+    out += '"';
+    return out;
+  }
+
   void startMdns() {
     MDNS.end();
     mdnsReady = MDNS.begin("cyberfish");
@@ -213,14 +452,23 @@ class NetServices {
     configTzTime("CST-8", "ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org");
   }
 
+  // Runs strictly on Core 0 via update() with bounded connect/read timeouts.
   void syncWeather() {
+    if (wifiSleeping || !staConnected) {
+      weatherSyncDone = true;
+      return;
+    }
     HTTPClient http;
     char url[192];
     snprintf(url, sizeof(url),
              "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current_weather=true",
              cityLat, cityLon);
-    http.setTimeout(2200);
-    if (!http.begin(url)) return;
+    http.setConnectTimeout(kWeatherTimeoutMs);
+    http.setTimeout(kWeatherTimeoutMs);
+    if (!http.begin(url)) {
+      weatherSyncDone = true;
+      return;
+    }
     const int code = http.GET();
     if (code == 200) {
       const String body = http.getString();
@@ -240,5 +488,6 @@ class NetServices {
       }
     }
     http.end();
+    weatherSyncDone = true;
   }
 };

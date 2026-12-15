@@ -30,7 +30,6 @@ static constexpr SceneInfo SCENES[] = {
    SceneStyle::CompleteReef, 3, 22, -1, 176, 1, false},
   {"dandelion", "蒲公英", "细密绒毛凝成一颗轻盈的白色花球，静静悬浮。",
    SceneStyle::Dandelion, 0, 22, -1, 176, 1, false},
-#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(AQUARIUM_C3_SCENE_TEST)
 #if !defined(AQUARIUM_S3_DUAL_OTA)
   {"jellyfish_chase", "抓水母", "海绵宝宝和派大星挥动网兜追逐粉色水母，霓虹描边与轻柔海草交织成一场水下游戏。",
    SceneStyle::JellyfishChase, 0, 22, -1, 176, 1, false},
@@ -64,7 +63,6 @@ static constexpr SceneInfo SCENES[] = {
    SceneStyle::Planet, 0, 22, -1, 176, 1, false, 4},
   {"planet_neptune", "海王星", "深蓝云层与风暴流转，海卫一逆行公转，淡环带有微亮弧段。",
    SceneStyle::Planet, 0, 22, -1, 176, 1, false, 5},
-#endif
 #endif
 };
 static constexpr size_t SCENE_COUNT = sizeof(SCENES) / sizeof(SCENES[0]);

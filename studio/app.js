@@ -646,7 +646,9 @@ $('espConnectBtn').onclick = async () => {
         rebuildSwimmers();
       }
     }
-    $('espLog').textContent = `已实时双向连接 ${d.board_name} · v${d.firmware_version} · ${d.scene_name} · ${d.fps.toFixed(1)} FPS（网页与实体屏已同步）`;
+    applyDeviceTelemetry(d, true);
+    startTelemetryPolling();
+    $('espLog').textContent = `已实时双向连接 ${d.board_name} · v${d.firmware_version} · ${d.scene_name} · ${(typeof d.fps === 'number' ? d.fps.toFixed(1) : '--')} FPS（网页与实体屏已同步）`;
   } catch (e) {
     $('espBadge').textContent = '连接失败';
     $('espLog').textContent = `无法连接到 ${$('espHost').value}：请确认电脑与鱼缸在同一局域网（或热点），且浏览器允许访问局域网 HTTP。`;
@@ -732,6 +734,247 @@ $('otaUploadBtn').onclick = async () => {
     $('espLog').textContent = '推送失败：请确认实体设备已刷入支持 Web OTA + CORS 的新版固件并在同一局域网。';
   }
 };
+
+// ── v0.40 S3 Hardware, Ecology & Telemetry Controls (P1/P2) ──────────────────
+let ecoMode = 'observer';
+let boidCount = 18;
+let camPwmKhz = 20;
+let camBlackFloor = 10;
+let camLockFps = 0;
+let wifiThermalSleep = false;
+let boidsSyncTimer = null;
+let telemetryTimer = null;
+let wifiScanPollTimer = null;
+
+function setChipActive(containerId, attrName, value) {
+  const valStr = String(value);
+  document.querySelectorAll(`#${containerId} button`).forEach((btn) => {
+    btn.classList.toggle('on', btn.dataset[attrName] === valStr);
+  });
+}
+
+function fmtNum(v, digits = 1, suffix = '') {
+  return (typeof v === 'number' && Number.isFinite(v)) ? `${v.toFixed(digits)}${suffix}` : '--';
+}
+
+function applyDeviceTelemetry(d, syncControls = false) {
+  if (!d || typeof d !== 'object') return;
+  $('telFps').textContent = fmtNum(d.fps, 1, ' FPS');
+  $('telP99').textContent = fmtNum(d.p99_ms, 2, ' ms');
+  $('telJitter').textContent = fmtNum(d.jitter_p99_ms, 2, ' ms');
+  $('telDma').textContent = (typeof d.dma_largest_free === 'number' && Number.isFinite(d.dma_largest_free))
+    ? `${(d.dma_largest_free / 1024).toFixed(1)} KB`
+    : '--';
+  const c0 = (typeof d.core0_pct === 'number' && Number.isFinite(d.core0_pct)) ? `${Math.round(d.core0_pct)}%` : '--';
+  const c1 = (typeof d.core1_pct === 'number' && Number.isFinite(d.core1_pct)) ? `${Math.round(d.core1_pct)}%` : '--';
+  $('telCpu').textContent = (c0 === '--' && c1 === '--') ? '--' : `${c0} / ${c1}`;
+  $('telTemp').textContent = fmtNum(d.chip_temp_c, 1, ' °C');
+  $('telAlgae').textContent = (typeof d.algae === 'number' && Number.isFinite(d.algae))
+    ? `${Math.round(clamp(d.algae, 0, 1) * 100)}%`
+    : '--';
+  const modeVal = d.eco_mode === 'keeper' || d.eco_mode === 1 ? 'keeper' : (d.eco_mode === 'observer' || d.eco_mode === 0 ? 'observer' : null);
+  $('telEcoMode').textContent = modeVal ? (modeVal === 'keeper' ? '饲养员 (Keeper)' : '观赏 (Observer)') : '--';
+  $('telBoids').textContent = (typeof d.boid_count === 'number' && Number.isFinite(d.boid_count)) ? `${d.boid_count} 条` : '--';
+  $('telThermal').textContent = (typeof d.wifi_thermal_sleep === 'boolean')
+    ? (d.wifi_thermal_sleep ? '已开启' : '关闭')
+    : '--';
+
+  if (syncControls) {
+    if (modeVal) {
+      ecoMode = modeVal;
+      setChipActive('ecoModeChips', 'mode', ecoMode);
+    }
+    if (typeof d.boid_count === 'number' && Number.isFinite(d.boid_count)) {
+      boidCount = Math.round(clamp(d.boid_count, 0, 20));
+      $('boidsSlider').value = String(boidCount);
+      $('boidsVal').textContent = `${boidCount} 条`;
+    }
+    if (typeof d.pwm_khz === 'number' && [5, 20, 40].includes(d.pwm_khz)) {
+      camPwmKhz = d.pwm_khz;
+      setChipActive('camPwmChips', 'val', camPwmKhz);
+    }
+    if (typeof d.black_floor === 'number' && [0, 10, 14].includes(d.black_floor)) {
+      camBlackFloor = d.black_floor;
+      setChipActive('camFloorChips', 'val', camBlackFloor);
+    }
+    if (typeof d.lock_fps === 'number' && [0, 30, 60].includes(d.lock_fps)) {
+      camLockFps = d.lock_fps;
+      setChipActive('camFpsChips', 'val', camLockFps);
+    }
+    if (typeof d.wifi_thermal_sleep === 'boolean') {
+      wifiThermalSleep = d.wifi_thermal_sleep;
+      $('chkWifiThermal').checked = wifiThermalSleep;
+    }
+  }
+}
+
+async function pollTelemetryOnce(syncControls = false) {
+  if (!isEspOnline()) return;
+  try {
+    const d = await espCall('/api/status');
+    applyDeviceTelemetry(d, syncControls);
+  } catch {}
+}
+
+function stopTelemetryPolling() {
+  if (telemetryTimer) {
+    clearInterval(telemetryTimer);
+    telemetryTimer = null;
+  }
+}
+
+function startTelemetryPolling() {
+  stopTelemetryPolling();
+  if (!$('chkTelemetryPoll').checked || !isEspOnline()) return;
+  telemetryTimer = setInterval(() => {
+    if (!isEspOnline() || !$('chkTelemetryPoll').checked) {
+      stopTelemetryPolling();
+      return;
+    }
+    pollTelemetryOnce(false);
+  }, 2000);
+}
+
+async function pushCameraConfig() {
+  if (!isEspOnline()) {
+    $('espLog').textContent = `已更新本地拍摄参数（PWM ${camPwmKhz} kHz · 纯黑门控 ${camBlackFloor} · 锁帧 ${camLockFps || '自由'}），连接设备后生效。`;
+    return;
+  }
+  try {
+    const res = await espCall('/api/camera', 'POST', {
+      pwm_khz: String(camPwmKhz),
+      black_floor: String(camBlackFloor),
+      lock_fps: String(camLockFps),
+    });
+    $('espLog').textContent = res.ok !== false
+      ? `已同步相机防穿帮参数：PWM ${camPwmKhz} kHz · 纯黑门控 ${camBlackFloor} · 帧率锁定 ${camLockFps || '自由'}`
+      : `相机参数设置失败：${res.error || '未知错误'}`;
+  } catch {
+    $('espLog').textContent = '相机参数同步失败：请确认实体 ESP32 在线且已升级至 v0.40+ 固件。';
+  }
+}
+
+document.querySelectorAll('#ecoModeChips button').forEach((btn) => {
+  btn.onclick = async () => {
+    ecoMode = btn.dataset.mode;
+    setChipActive('ecoModeChips', 'mode', ecoMode);
+    if (!isEspOnline()) return;
+    try {
+      const res = await espCall('/api/eco/mode', 'POST', { mode: ecoMode });
+      $('espLog').textContent = res.ok !== false
+        ? `已切换生态模式为：${ecoMode === 'keeper' ? '饲养员模式 (Keeper)' : '观赏模式 (Observer)'}`
+        : `生态模式切换失败：${res.error || '未知错误'}`;
+      pollTelemetryOnce(false);
+    } catch {
+      $('espLog').textContent = '生态模式切换失败：请确认实体 ESP32 在线。';
+    }
+  };
+});
+
+$('boidsSlider').oninput = (e) => {
+  boidCount = parseInt(e.target.value, 10);
+  $('boidsVal').textContent = `${boidCount} 条`;
+  if (!isEspOnline()) return;
+  clearTimeout(boidsSyncTimer);
+  boidsSyncTimer = setTimeout(async () => {
+    try {
+      const res = await espCall('/api/eco/boids', 'POST', { count: String(boidCount) });
+      if (res.ok !== false) {
+        $('espLog').textContent = `已更新群游小鱼数量为 ${boidCount} 条`;
+        pollTelemetryOnce(false);
+      }
+    } catch {}
+  }, 150);
+};
+
+document.querySelectorAll('#camPwmChips button').forEach((btn) => {
+  btn.onclick = () => {
+    camPwmKhz = parseInt(btn.dataset.val, 10);
+    setChipActive('camPwmChips', 'val', camPwmKhz);
+    pushCameraConfig();
+  };
+});
+
+document.querySelectorAll('#camFloorChips button').forEach((btn) => {
+  btn.onclick = () => {
+    camBlackFloor = parseInt(btn.dataset.val, 10);
+    setChipActive('camFloorChips', 'val', camBlackFloor);
+    pushCameraConfig();
+  };
+});
+
+document.querySelectorAll('#camFpsChips button').forEach((btn) => {
+  btn.onclick = () => {
+    camLockFps = parseInt(btn.dataset.val, 10);
+    setChipActive('camFpsChips', 'val', camLockFps);
+    pushCameraConfig();
+  };
+});
+
+$('chkWifiThermal').onchange = async (e) => {
+  wifiThermalSleep = e.target.checked;
+  if (!isEspOnline()) return;
+  try {
+    const res = await espCall('/api/wifi/thermal', 'POST', { enabled: wifiThermalSleep ? '1' : '0' });
+    $('espLog').textContent = res.ok !== false
+      ? (wifiThermalSleep
+          ? '已开启 Wi-Fi 控温模式（同步 NTP/天气后将自动休眠，短按 GPIO0 唤醒 10 分钟）'
+          : '已关闭 Wi-Fi 控温模式（保持常驻连接）')
+      : `控温模式设置失败：${res.error || '未知错误'}`;
+    pollTelemetryOnce(false);
+  } catch {
+    $('espLog').textContent = 'Wi-Fi 控温模式设置失败：请确认实体 ESP32 在线。';
+  }
+};
+
+function renderWifiScanResults(networks) {
+  const list = $('espWifiScanList');
+  list.innerHTML = '';
+  if (!Array.isArray(networks) || !networks.length) {
+    list.innerHTML = '<span class="hintText">未扫描到周边 Wi-Fi 热点。</span>';
+    return;
+  }
+  networks.forEach((n) => {
+    const pill = document.createElement('span');
+    pill.className = 'wifiNetPill';
+    const lock = n.secure ? '🔒 ' : '';
+    pill.textContent = `${lock}${n.ssid} (${n.rssi} dBm)`;
+    list.append(pill);
+  });
+}
+
+async function pollWifiScan(attempt = 0) {
+  clearTimeout(wifiScanPollTimer);
+  try {
+    const res = await espCall('/api/wifi/scan', 'GET');
+    if (res.status === 'scanning') {
+      if (attempt < 15) {
+        $('espWifiScanStatus').textContent = `Core 0 正在后台扫描周边 Wi-Fi… (${attempt + 1}/15)`;
+        wifiScanPollTimer = setTimeout(() => pollWifiScan(attempt + 1), 800);
+      } else {
+        $('espWifiScanStatus').textContent = '扫描超时，请稍后重试。';
+      }
+      return;
+    }
+    const nets = Array.isArray(res.networks) ? res.networks : [];
+    $('espWifiScanStatus').textContent = `扫描完成：发现 ${nets.length} 个热点（全程未阻塞 Core 1 渲染）。`;
+    renderWifiScanResults(nets);
+  } catch {
+    $('espWifiScanStatus').textContent = '扫描失败：请先连接实体 ESP32 设备。';
+  }
+}
+
+$('espWifiScanBtn').onclick = () => {
+  $('espWifiScanStatus').textContent = '正在触发 Core 0 非阻塞异步扫描…';
+  $('espWifiScanList').innerHTML = '';
+  pollWifiScan(0);
+};
+
+$('chkTelemetryPoll').onchange = () => {
+  if ($('chkTelemetryPoll').checked) startTelemetryPolling();
+  else stopTelemetryPolling();
+};
+$('espTelemetryRefreshBtn').onclick = () => pollTelemetryOnce(true);
 
 // Boot
 renderDecorChips();

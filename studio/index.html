@@ -359,6 +359,56 @@
       font-size: 12px;
       color: #c5f4ff;
     }
+    .s3Panel {
+      background: #0b121b;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px;
+      margin: 14px 0;
+    }
+    .s3Panel h3:first-child { margin-top: 0; }
+    .hintText {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.55;
+      margin: 4px 0 0;
+    }
+    .telemetryGrid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .telCard {
+      background: #0d1622;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .telLabel { font-size: 11px; color: var(--muted); }
+    .telVal {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+    .wifiScanList {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .wifiNetPill {
+      font-size: 11px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #101b29;
+      border: 1px solid var(--line);
+      color: var(--text);
+    }
   </style>
 </head>
 <body>
@@ -584,6 +634,97 @@
         <button id="espFeedBtn">遥控实体投喂</button>
         <button id="espFwBtn">遥控实体放烟花</button>
       </div>
+      <div class="s3Panel" id="s3P1P2Panel">
+        <h3>v0.40 S3 硬件与生态设置 (P1/P2)</h3>
+
+        <div class="formRow">
+          <span>生态模式</span>
+          <div class="chips" id="ecoModeChips">
+            <button class="chip on" data-mode="observer">观赏模式 (Observer)</button>
+            <button class="chip" data-mode="keeper">饲养员模式 (Keeper)</button>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>群游小鱼数量</span>
+          <div class="sliderRow">
+            <input id="boidsSlider" type="range" min="0" max="20" step="1" value="18">
+            <span id="boidsVal">18 条</span>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>相机 PWM 频率</span>
+          <div class="chips" id="camPwmChips">
+            <button class="chip" data-val="5">5 kHz</button>
+            <button class="chip on" data-val="20">20 kHz</button>
+            <button class="chip" data-val="40">40 kHz</button>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>纯黑门控防穿帮</span>
+          <div class="chips" id="camFloorChips">
+            <button class="chip" data-val="0">0 (关闭)</button>
+            <button class="chip on" data-val="10">10 (均衡)</button>
+            <button class="chip" data-val="14">14 (严格棱镜)</button>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>拍摄帧率锁定</span>
+          <div class="chips" id="camFpsChips">
+            <button class="chip on" data-val="0">自由帧率</button>
+            <button class="chip" data-val="30">30 FPS</button>
+            <button class="chip" data-val="60">60 FPS</button>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>Wi-Fi 控温模式</span>
+          <div>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="chkWifiThermal"> NTP/天气同步后自动关闭 Wi-Fi 射频控温
+            </label>
+            <p class="hintText">开启后可显著降低 S3-Zero 机身温升；需重新连接 Studio 时，短按板载 <b>GPIO0 (BOOT)</b> 键即可唤醒 10 分钟联调窗口。</p>
+          </div>
+        </div>
+
+        <div class="formRow">
+          <span>异步 Wi-Fi 扫描</span>
+          <div>
+            <div class="quickRow">
+              <button id="espWifiScanBtn">扫描周边 Wi-Fi (Core 0 非阻塞)</button>
+            </div>
+            <div class="hintText" id="espWifiScanStatus">点击后通过 GET /api/wifi/scan 异步轮询，不阻塞鱼缸渲染。</div>
+            <div class="wifiScanList" id="espWifiScanList"></div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px">
+          <h3 style="margin:0">实时遥测 (GET /api/status)</h3>
+          <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted)">
+            <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input type="checkbox" id="chkTelemetryPoll" checked> 自动刷新(2s)
+            </label>
+            <button id="espTelemetryRefreshBtn" style="padding:4px 10px;font-size:12px">立即刷新</button>
+          </div>
+        </div>
+
+        <div class="telemetryGrid" id="espTelemetryGrid">
+          <div class="telCard"><span class="telLabel">实时帧率 (FPS)</span><span class="telVal" id="telFps">--</span></div>
+          <div class="telCard"><span class="telLabel">P99 帧耗时</span><span class="telVal" id="telP99">--</span></div>
+          <div class="telCard"><span class="telLabel">P99 帧抖动</span><span class="telVal" id="telJitter">--</span></div>
+          <div class="telCard"><span class="telLabel">DMA 最大连续块</span><span class="telVal" id="telDma">--</span></div>
+          <div class="telCard"><span class="telLabel">双核占用 (C0/C1)</span><span class="telVal" id="telCpu">--</span></div>
+          <div class="telCard"><span class="telLabel">芯片温度</span><span class="telVal" id="telTemp">--</span></div>
+          <div class="telCard"><span class="telLabel">缸底藻类</span><span class="telVal" id="telAlgae">--</span></div>
+          <div class="telCard"><span class="telLabel">生态模式</span><span class="telVal" id="telEcoMode">--</span></div>
+          <div class="telCard"><span class="telLabel">群游数量</span><span class="telVal" id="telBoids">--</span></div>
+          <div class="telCard"><span class="telLabel">Wi-Fi 控温</span><span class="telVal" id="telThermal">--</span></div>
+        </div>
+      </div>
+
       <h3>网页无线 OTA 升级（免插 USB 线）</h3>
       <div class="formRow">
         <span>选择固件 (.bin)</span>

@@ -6,7 +6,7 @@ if(-not $ArduinoCli){$command=Get-Command arduino-cli -ErrorAction SilentlyConti
 if(-not $ArduinoCli){$process=Get-Process arduino-cli -ErrorAction SilentlyContinue | Select-Object -First 1;if($process){$ArduinoCli=$process.Path}}
 if(-not $ArduinoCli -or -not(Test-Path -LiteralPath $ArduinoCli)){throw 'Open Arduino IDE or pass -ArduinoCli pointing to arduino-cli.exe.'}
 $variant = if ($N16R8) {'n16r8'} else {'n8r8'}
-if(-not $ReleaseName){$ReleaseName=if($N16R8){'s3-n16r8-v0.19-prism30'}else{'s3-v0.19-prism30'}}
+if(-not $ReleaseName){$ReleaseName=if($N16R8){'s3-n16r8-v0.40-p1p2'}else{'s3-v0.40-p1p2'}}
 $buildDirectory=Join-Path $env:TEMP $(if ($N16R8) {'cyber-aquarium-s3-n16r8-build'} else {'cyber-aquarium-s3-build'})
 if($buildDirectory -match '[^\x00-\x7F]'){throw 'TEMP must be ASCII for the ESP32 Windows toolchain.'}
 $sketchDirectory=Join-Path $projectRoot $(if ($N16R8) {'firmware\CyberAquariumS3N16R8'} else {'firmware\CyberAquariumS3'})
